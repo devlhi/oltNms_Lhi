@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\SnmpOlt;
 use App\Models\User;
+use App\Services\Snmp\GoSnmpPoller;
 use App\Services\ZteCliProvisioningExecutor;
 use App\Support\OltTargetGuard;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -114,6 +115,94 @@ class OltTargetGuardTest extends TestCase
         $this->assertFalse(OltTargetGuard::allowsAddress('::ffff:127.0.0.1', null));
         $this->assertTrue(OltTargetGuard::allowsAddress('::ffff:10.0.0.5', null));
         $this->assertFalse(OltTargetGuard::allowsAddress('2001:db8::1', 7), 'OLT partner selalu IPv4');
+    }
+
+    public function test_ipv6_internal_and_transition_ranges_are_blocked(): void
+    {
+        foreach ([
+            'fc00::1', 'fdff:ffff::1', 'fd00:ec2::254', 'FD00:EC2::254',
+            'ff02::1', 'ffff::1', 'febf::1',
+            '::192.0.2.1', '::a00:5',
+            '64:ff9b::a00:1', '64:ff9b:1:ffff::1',
+            '2001:0:4136:e378::1', '2002:a00:1::1',
+            '100::1', '100::ffff:ffff:ffff:ffff',
+        ] as $ip) {
+            $this->assertFalse(OltTargetGuard::allowsAddress($ip, null), "{$ip} must be blocked");
+            $this->assertFalse(OltTargetGuard::allowsAddress($ip, 7));
+        }
+    }
+
+    public function test_central_staff_can_still_use_global_ipv6(): void
+    {
+        foreach (['2001:db8::1', '2606:4700:4700::1111', '2400:cb00::2'] as $ip) {
+            $this->assertTrue(OltTargetGuard::allowsAddress($ip, null), "{$ip} must remain allowed");
+            $this->assertFalse(OltTargetGuard::allowsAddress($ip, 7));
+        }
+    }
+
+    public function test_configured_ipv6_cidrs_match_all_128_bits_including_partial_bytes(): void
+    {
+        foreach ([
+            ['2001:db8:1234::/48', '2001:0DB8:1234:ffff::1', '2001:db8:1235::1'],
+            ['2001:db8:1234:5678:8000::/65', '2001:db8:1234:5678:ffff::1', '2001:db8:1234:5678:7fff::1'],
+            ['2001:db8::/127', '2001:db8::1', '2001:db8::2'],
+            ['2001:db8::5/128', '2001:0db8:0:0:0:0:0:5', '2001:db8::4'],
+            ['::ffff:10.1.2.0/120', '::ffff:10.1.2.5', '::ffff:10.1.3.5'],
+        ] as [$cidr, $blocked, $allowed]) {
+            config(['olt.target_guard.blocked_cidrs' => [$cidr]]);
+            $this->assertFalse(OltTargetGuard::allowsAddress($blocked, null), $cidr);
+            $this->assertTrue(OltTargetGuard::allowsAddress($allowed, null), $cidr);
+            $this->assertTrue(OltTargetGuard::allowsAddress('10.98.1.5', null), 'do not mix address families');
+        }
+
+        config(['olt.target_guard.blocked_cidrs' => ['::/0']]);
+        $this->assertFalse(OltTargetGuard::allowsAddress('2606:4700:4700::1111', null));
+        $this->assertTrue(OltTargetGuard::allowsAddress('10.98.1.5', null));
+
+        config(['olt.target_guard.blocked_cidrs' => ['2001:db8::/129', '2001:db8::/-1', '2001:db8::/bad']]);
+        $this->assertTrue(OltTargetGuard::allowsAddress('2001:db8::1', null));
+    }
+
+    public function test_ipv4_mapped_addresses_still_apply_ipv4_block_lists(): void
+    {
+        config(['olt.target_guard.blocked_cidrs' => ['10.99.0.0/16']]);
+
+        $this->assertFalse(OltTargetGuard::allowsAddress('::ffff:10.99.1.5', null));
+        $this->assertTrue(OltTargetGuard::allowsAddress('::ffff:10.98.1.5', null));
+    }
+
+    public function test_own_server_ipv6_is_blocked_in_equivalent_notations(): void
+    {
+        $cache = new \ReflectionProperty(OltTargetGuard::class, 'ownHostCache');
+        $originalCache = $cache->getValue();
+        $originalAddress = $_SERVER['SERVER_ADDR'] ?? null;
+
+        try {
+            $_SERVER['SERVER_ADDR'] = '2001:0db8:abcd:0:0:0:0:5';
+            $cache->setValue(null, null);
+
+            $this->assertFalse(OltTargetGuard::allowsAddress('2001:db8:abcd::5', null));
+            $this->assertFalse(OltTargetGuard::allowsAddress('2001:0db8:abcd::5', null));
+            $this->assertTrue(OltTargetGuard::allowsAddress('2001:db8:abcd::6', null));
+        } finally {
+            $cache->setValue(null, $originalCache);
+            if ($originalAddress === null) {
+                unset($_SERVER['SERVER_ADDR']);
+            } else {
+                $_SERVER['SERVER_ADDR'] = $originalAddress;
+            }
+        }
+    }
+
+    public function test_go_poller_rejects_blocked_targets_before_starting_a_process(): void
+    {
+        config(['services.snmp_poller.binary' => 'does-not-exist']);
+        $olt = new SnmpOlt(['ip' => 'fd00:ec2::254', 'snmp_version' => 'v2c']);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage(__('olt.target_not_allowed'));
+
+        app(GoSnmpPoller::class)->poll($olt, true);
     }
 
     public function test_assert_allowed_menahan_baris_lama_yang_tersimpan_sebelum_aturan(): void

@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\SmartOltProfile;
 use App\Models\SnmpOlt;
 use Illuminate\Support\Arr;
+use RuntimeException;
 
 class ZteProfileCatalogService
 {
@@ -18,9 +19,7 @@ class ZteProfileCatalogService
         'traffic' => 'show gpon profile traffic',
     ];
 
-    public function __construct(private readonly ZteCliProvisioningExecutor $executor)
-    {
-    }
+    public function __construct(private readonly ZteCliProvisioningExecutor $executor) {}
 
     /**
      * @return array{count:int, output:string}
@@ -29,6 +28,10 @@ class ZteProfileCatalogService
     {
         $script = "terminal length 0\n".implode("\n", self::SHOW_COMMANDS);
         $result = $this->executor->execute($olt, $script);
+        if (! ($result['ok'] ?? false)) {
+            throw new RuntimeException($result['error'] ?? __('olt.cli_exec_failed'));
+        }
+
         $profiles = $this->parse($result['output']);
         $count = 0;
 
@@ -73,7 +76,7 @@ class ZteProfileCatalogService
     }
 
     /**
-     * @param array<string, mixed> $data
+     * @param  array<string, mixed>  $data
      */
     public function buildScript(string $action, array $data, ?string $oldName = null): string
     {
@@ -259,7 +262,7 @@ class ZteProfileCatalogService
     }
 
     /**
-     * @param array<string, mixed> $data
+     * @param  array<string, mixed>  $data
      */
     private function addScript(string $type, array $data): string
     {

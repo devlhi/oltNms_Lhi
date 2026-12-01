@@ -8,6 +8,14 @@ import { useI18n } from 'vue-i18n';
 
 const { t } = useI18n({ useScope: 'global' });
 
+// Trust only catalog markup; never let interpolated data become HTML.
+const htmlText = (value) => String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 const props = defineProps({
     show: { type: Boolean, default: false },
     olt: { type: Object, required: true },
@@ -95,7 +103,7 @@ const start = async (execute) => {
                 </span>
                 <h3 class="text-base font-semibold text-white">{{ $t('tr069.enable_title') }}</h3>
             </div>
-            <p class="mt-2 text-sm text-slate-400" v-html="$t('tr069.intro', { slot, port, olt: olt.name })"></p>
+            <p class="mt-2 text-sm text-slate-400" v-html="$t('tr069.intro', { slot: htmlText(slot), port: htmlText(port), olt: htmlText(olt.name) })"></p>
 
             <dl class="mt-4 space-y-1.5 rounded-lg border border-white/10 bg-canvas-3/40 px-3 py-3 text-xs">
                 <div class="flex justify-between gap-3"><dt class="text-slate-500">ACS URL</dt><dd class="font-mono text-slate-200">{{ acs.url }}</dd></div>
@@ -166,13 +174,13 @@ const start = async (execute) => {
                 <div class="rounded-lg bg-slate-800/60 py-2.5"><div class="text-lg font-semibold text-red-300">{{ progress.failed }}</div>{{ $t('tr069.read_failed') }}</div>
             </div>
 
-            <p v-if="progress.total === 0" class="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200" v-html="$t('tr069.no_cache', { slot, port })"></p>
+            <p v-if="progress.total === 0" class="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200" v-html="$t('tr069.no_cache', { slot: htmlText(slot), port: htmlText(port) })"></p>
             <p v-else-if="progress.applied === 0" class="mt-4 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-200">
                 {{ $t('tr069.all_active') }}
             </p>
             <p v-else class="mt-4 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200">
                 <TriangleAlert class="mt-0.5 h-4 w-4 flex-shrink-0" />
-                <span v-html="$t('tr069.will_write', { applied: progress.applied })"></span>
+                <span v-html="$t('tr069.will_write', { applied: htmlText(progress.applied) })"></span>
             </p>
 
             <div v-if="failedItems.length" class="mt-3 max-h-32 space-y-1.5 overflow-y-auto rounded-lg border border-white/10 bg-canvas-3/40 p-3">

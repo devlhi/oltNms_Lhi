@@ -14,6 +14,7 @@ use App\Services\OltPortLabelService;
 use App\Services\OnuOdpService;
 use App\Services\SmartOltSnmpServiceResolver;
 use App\Services\Snmp\OltSnmpClient;
+use App\Support\CliCredentials;
 use App\Support\PonPortCards;
 use App\Support\SmartOltSupport;
 use Illuminate\Http\RedirectResponse;
@@ -147,7 +148,6 @@ class HiosoOltController extends Controller
         ]);
     }
 
-
     /**
      * Halaman "PON Port" — kartu per port + cari ONU, padanan halaman GPON Port ZTE.
      * Halaman Vue `SmartOlt/PonPorts` dipakai bersama ZTE, C-Data & HiOSO (prop `route_prefix`).
@@ -163,6 +163,7 @@ class HiosoOltController extends Controller
             'scanned_at' => data_get($olt->last_test_result, 'onu_scanned_at'),
         ]);
     }
+
     public function portOnus(Request $request, SnmpOlt $olt, int $slot, int $port, CDataOltScanner $scanner, OnuOdpService $odpService, OltPortLabelService $labels, GenieacsMapService $genieacsMap): Response
     {
         $this->ensureFreshScan($olt, $scanner);
@@ -532,13 +533,15 @@ class HiosoOltController extends Controller
             'snmp_version' => ['required', Rule::in(['v1', 'v2c'])],
             'cli_transport' => ['nullable', Rule::in(['telnet', 'ssh'])],
             'cli_port' => ['nullable', 'integer', 'between:1,65535'],
-            'cli_username' => ['nullable', 'string', 'max:100'],
-            'cli_password' => ['nullable', 'string', 'max:255'],
+            'cli_username' => ['nullable', 'string', 'max:100', CliCredentials::validationRule()],
+            'cli_password' => ['nullable', 'string', 'max:255', CliCredentials::validationRule()],
             'polling_enabled' => ['boolean'],
             'poll_interval_minutes' => ['nullable', 'integer', 'between:1,1440'],
             'rx_poll_interval_minutes' => ['nullable', 'integer', 'between:1,1440'],
         ], [
             'ip.unique' => __('olt.ip_port_taken'),
+            'cli_username.not_regex' => __('olt.cli_credentials_invalid'),
+            'cli_password.not_regex' => __('olt.cli_credentials_invalid'),
         ]);
     }
 

@@ -3,6 +3,7 @@
 namespace App\Providers;
 
 use App\Models\AuditLog;
+use App\Models\SnmpOlt;
 use App\Support\AuditLogger;
 use App\Support\Theme;
 use Illuminate\Auth\Events\Failed;
@@ -14,6 +15,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\View;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Sanctum\PersonalAccessToken;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -33,9 +35,35 @@ class AppServiceProvider extends ServiceProvider
         $this->bootTheme();
 
         // Rate limiter untuk grup rute API (dipakai middleware `throttle:api`).
-        // 120 request/menit per token (atau per IP bila belum login).
-        RateLimiter::for('api', fn (Request $request) => Limit::perMinute(120)
-            ->by($request->user()?->id ?: $request->ip()));
+        // 120 request/menit per token (fallback ke user lalu IP bila bukan token).
+        RateLimiter::for('api', function (Request $request) {
+            $user = $request->user();
+            $token = $user?->currentAccessToken();
+
+            $key = match (true) {
+                $token instanceof PersonalAccessToken && $token->getKey() !== null => 'token:'.$token->getKey(),
+                $user !== null => 'user:'.$user->getAuthIdentifier(),
+                default => 'ip:'.$request->ip(),
+            };
+
+            return Limit::perMinute(120)->by($key);
+        });
+
+        // Rate limiter untuk aksi tulis/CLI live OLT lewat API (dipakai `throttle:olt-cli-write`).
+        // Dibatasi per kombinasi OLT + user (30 req/menit) agar trafik satu OLT tak memblokir OLT lain
+        // dan rotasi token milik user yang sama tak bisa melampaui batas CLI pada satu perangkat.
+        RateLimiter::for('olt-cli-write', function (Request $request) {
+            $oltParam = $request->route('olt');
+            $oltKey = $oltParam instanceof SnmpOlt
+                ? (string) $oltParam->getKey()
+                : (is_scalar($oltParam) ? (string) $oltParam : 'global');
+
+            $actorKey = $request->user()?->getAuthIdentifier() !== null
+                ? 'user:'.$request->user()->getAuthIdentifier()
+                : 'ip:'.$request->ip();
+
+            return Limit::perMinute(30)->by("olt:{$oltKey}|{$actorKey}");
+        });
 
         // Rate limiter untuk aksi refresh/test on-demand yang MAHAL (SNMP walk penuh /
         // sesi telnet sinkron). Tanpa gerbang ini seorang user terautentikasi bisa

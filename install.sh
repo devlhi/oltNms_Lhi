@@ -557,13 +557,19 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
+        # Jangan catat query tiket WebSocket di access log.
+        access_log off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }
 
     # APK Android: jangan di-cache CDN/proxy (Cloudflare) — tiap build harus fresh.
     location ~* ^/downloads/.*\.apk\$ {
+        add_header X-Frame-Options "SAMEORIGIN";
+        add_header X-Content-Type-Options "nosniff";
+        add_header Referrer-Policy "strict-origin-when-cross-origin";
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
         add_header Cache-Control "no-store" always;
         try_files \$uri =404;
     }

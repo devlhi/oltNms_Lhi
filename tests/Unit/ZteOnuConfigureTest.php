@@ -2,7 +2,9 @@
 
 namespace Tests\Unit;
 
+use App\Models\AcsSetting;
 use App\Models\SnmpOlt;
+use App\Services\ZteC600ProvisioningScriptBuilder;
 use App\Services\ZteCliProvisioningExecutor;
 use App\Services\ZteOnuReconfigureScriptBuilder;
 use App\Services\ZteOnuRunningConfigService;
@@ -1251,6 +1253,46 @@ RAW;
         $this->assertFalse(SmartOltSupport::capabilities('zte', $c600)['supports_onu_config_write']);
         // C320: tulis boleh.
         $this->assertTrue(SmartOltSupport::capabilities('zte', $c320)['supports_onu_config_write']);
+    }
+
+    public function test_builders_refuse_to_emit_acs_password_reuse_sentinel(): void
+    {
+        $base = $this->parser()->parse($this->sampleRaw());
+        $target = [...$base, 'acs_password' => AcsSetting::PASSWORD_REUSE];
+
+        try {
+            (new ZteOnuReconfigureScriptBuilder)->build($base, $target, ['onu_iface' => 'gpon-onu_1/2/1:3']);
+            $this->fail('Expected reconfigure builder to reject ACS sentinel.');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('sentinel', strtolower($e->getMessage()));
+        }
+
+        try {
+            (new ZteProvisioningScriptBuilder)->build([
+                'slot' => 1, 'port' => 1, 'onu_id' => 1, 'serial_number' => 'ZTEG12345678',
+                'customer_name' => 'Uji', 'vlan' => 100, 'tr069_enabled' => true,
+                'acs_url' => 'http://acs.example.net:7547', 'acs_username' => 'u',
+                'acs_password' => AcsSetting::PASSWORD_REUSE,
+            ]);
+            $this->fail('Expected provisioning builder to reject ACS sentinel.');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('sentinel', strtolower($e->getMessage()));
+        }
+
+        try {
+            (new ZteC600ProvisioningScriptBuilder)->build([
+                'slot' => 1, 'port' => 1, 'onu_id' => 1, 'serial_number' => 'ZTEG12345678',
+                'customer_name' => 'Uji', 'onu_type' => 'F609',
+                'internet_vlan' => 200, 'internet_tcont_profile' => '10MB',
+                'mgmt_vlan' => 601, 'mgmt_tcont_profile' => 'MNG',
+                'mgmt_ip' => '10.200.0.10', 'mgmt_mask' => '255.255.240.0', 'mgmt_gateway' => '10.200.0.1',
+                'acs_url' => 'http://acs.example.net:7547', 'acs_username' => 'u',
+                'acs_password' => AcsSetting::PASSWORD_REUSE,
+            ]);
+            $this->fail('Expected C600 builder to reject ACS sentinel.');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('sentinel', strtolower($e->getMessage()));
+        }
     }
 
     private function recordingExecutor(): ZteCliProvisioningExecutor

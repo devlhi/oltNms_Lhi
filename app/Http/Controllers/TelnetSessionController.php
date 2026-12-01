@@ -5,6 +5,8 @@ namespace App\Http\Controllers;
 use App\Models\AuditLog;
 use App\Models\SnmpOlt;
 use App\Support\AuditLogger;
+use App\Support\CliCredentials;
+use App\Support\OltTargetGuard;
 use App\Support\Telnet\TelnetTicket;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -23,6 +25,13 @@ class TelnetSessionController extends Controller
 
         if (! $olt->cli_username || ! $olt->cli_password) {
             return response()->json(['message' => __('olt.cli_credentials_missing')], 422);
+        }
+
+        try {
+            OltTargetGuard::assertAllowed($olt);
+            CliCredentials::assertSafe($olt);
+        } catch (\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
         }
 
         $token = TelnetTicket::issue($request->user()->id, $olt->id);
@@ -44,10 +53,16 @@ class TelnetSessionController extends Controller
     private function wsUrl(Request $request, string $token): string
     {
         $base = config('telnet.ws_url');
+        $scheme = $request->isSecure() ? 'wss' : 'ws';
 
         if (! $base) {
             // No public URL configured: connect directly to the daemon port (dev/localhost).
-            $base = sprintf('ws://%s:%d', $request->getHost(), (int) config('telnet.proxy.port', 6002));
+            $host = $request->getHost();
+            if (str_contains($host, ':') && ! str_starts_with($host, '[')) {
+                $host = "[{$host}]";
+            }
+
+            $base = sprintf('%s://%s:%d', $scheme, $host, (int) config('telnet.proxy.port', 6002));
         } elseif (str_starts_with($base, '/')) {
             // Relative path proxied by the web server: derive scheme + host from the request.
             // getHttpHost() (BUKAN getHost()) supaya PORT non-standar ikut terbawa —
@@ -55,7 +70,7 @@ class TelnetSessionController extends Controller
             // menghasilkan ws://localhost/telnet-ws yang menembak port 80 (tak ada
             // listener) -> browser langsung "WebSocket error". Di port 80/443 nilainya
             // identik dengan getHost(), jadi deploy install.sh tak berubah.
-            $base = ($request->isSecure() ? 'wss' : 'ws').'://'.$request->getHttpHost().$base;
+            $base = $scheme.'://'.$request->getHttpHost().$base;
         }
 
         $sep = str_contains($base, '?') ? '&' : '?';

@@ -955,6 +955,107 @@ class ZteCardUplinkService
     }
 
     /**
+     * Tambah & tag satu VLAN pada interface uplink ZTE tanpa auto-`write` (simpan config terpisah),
+     * disertai verifikasi readback lewat {@see refreshVlanMapping()}.
+     *
+     * @return array{ok:bool, applied:bool, verified:bool, status:string, interface:string, vlan_id:int, tagged_vlans:string[]|null, error:string|null}
+     */
+    public function addPortVlan(SnmpOlt $olt, string $interface, int $vlanId): array
+    {
+        if ($vlanId < 1 || $vlanId > 4094) {
+            throw new RuntimeException('VLAN ID harus berada di rentang 1–4094.');
+        }
+
+        if (preg_match('/^(?:gei|xgei|smartgroup)[0-9_\/-]+$/i', $interface) !== 1) {
+            throw new RuntimeException('Interface uplink ZTE tidak valid.');
+        }
+
+        $script = implode("\n", [
+            'configure terminal',
+            "vlan {$vlanId}",
+            'exit',
+            "interface {$interface}",
+            "switchport vlan {$vlanId} tag",
+            'end',
+        ]);
+
+        $result = $this->executor->execute($olt, $script);
+
+        if (! ($result['ok'] ?? false)) {
+            return [
+                'ok' => false,
+                'applied' => false,
+                'verified' => false,
+                'status' => 'failed',
+                'interface' => $interface,
+                'vlan_id' => $vlanId,
+                'tagged_vlans' => null,
+                'error' => $result['error'] ?? 'Perintah tag VLAN ditolak OLT.',
+            ];
+        }
+
+        try {
+            $mapping = $this->refreshVlanMapping($olt, $interface);
+        } catch (Throwable $e) {
+            return [
+                'ok' => false,
+                'applied' => true,
+                'verified' => false,
+                'status' => 'applied_but_unverified',
+                'interface' => $interface,
+                'vlan_id' => $vlanId,
+                'tagged_vlans' => null,
+                'error' => 'VLAN ditulis ke OLT, tetapi readback verifikasi gagal: '.$e->getMessage(),
+            ];
+        }
+
+        $tagged = $mapping['tagged_vlans'];
+        if (! $this->taggedVlansContain($tagged, $vlanId)) {
+            return [
+                'ok' => false,
+                'applied' => true,
+                'verified' => false,
+                'status' => 'applied_but_unverified',
+                'interface' => $interface,
+                'vlan_id' => $vlanId,
+                'tagged_vlans' => $tagged,
+                'error' => "VLAN {$vlanId} belum tampak pada readback interface {$interface}.",
+            ];
+        }
+
+        return [
+            'ok' => true,
+            'applied' => true,
+            'verified' => true,
+            'status' => 'verified',
+            'interface' => $interface,
+            'vlan_id' => $vlanId,
+            'tagged_vlans' => $tagged,
+            'error' => null,
+        ];
+    }
+
+    /**
+     * @param  string[]  $tokens
+     */
+    private function taggedVlansContain(array $tokens, int $vlanId): bool
+    {
+        foreach ($tokens as $token) {
+            $token = trim((string) $token);
+            if ($token === (string) $vlanId) {
+                return true;
+            }
+            if (preg_match('/^(\d+)\s*-\s*(\d+)$/', $token, $m) === 1
+                && $vlanId >= (int) $m[1]
+                && $vlanId <= (int) $m[2]) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Set (or clear) the free-text description of a GPON PON port via CLI.
      * `$interface` must be the PON-port form (gpon-olt_1/… on C300/C320, gpon_olt-1/… on C600).
      * A null/empty description issues `no description`. On success the interface detail is
@@ -1280,7 +1381,7 @@ class ZteCardUplinkService
         foreach ($lines as $line) {
             $line = trim($line);
 
-            if (stripos($line, 'TaggedVlan:') !== false) {
+            if (preg_match('/^TaggedVlan:/i', $line) === 1) {
                 $collecting = true;
                 $inline = trim(substr($line, strpos($line, ':') + 1));
 

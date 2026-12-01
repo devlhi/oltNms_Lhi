@@ -79,6 +79,10 @@ CLI;
     /** @return array{0:resource,1:resource} */
     private function socketPair(): array
     {
+        if (PHP_OS_FAMILY === 'Windows') {
+            $this->markTestSkipped('Unix socket pairs are unavailable on Windows; reader behavior is covered by memory-stream tests.');
+        }
+
         $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
         $this->assertIsArray($pair);
         stream_set_blocking($pair[0], false);

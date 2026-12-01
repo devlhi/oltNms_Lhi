@@ -2,6 +2,9 @@
 
 namespace App\Services;
 
+use App\Models\AcsSetting;
+use RuntimeException;
+
 /**
  * Builds a *delta* CLI script for reconfiguring an existing ONU: only the lines
  * that differ between the live baseline and the edited target are emitted
@@ -574,10 +577,21 @@ class ZteOnuReconfigureScriptBuilder
     {
         $old = (bool) ($baseline['tr069'] ?? false);
         $new = (bool) ($target['tr069'] ?? false);
+        $explicitPassword = $this->str($target['acs_password'] ?? null);
+
+        if ($explicitPassword === AcsSetting::PASSWORD_REUSE) {
+            throw new RuntimeException('ACS password sentinel cannot be emitted in a CLI script.');
+        }
 
         if ($old === $new) {
             // Even when enabled state is unchanged, re-emit ACS if its credentials changed.
-            if ($new && ! $this->same($this->str($baseline['acs_url'] ?? null), $this->str($target['acs_url'] ?? null))) {
+            $hasExplicitPassword = $explicitPassword !== '' && preg_match('/^\*+\z/', $explicitPassword) !== 1;
+
+            if ($new && (
+                ! $this->same($this->str($baseline['acs_url'] ?? null), $this->str($target['acs_url'] ?? null))
+                || ! $this->same($this->str($baseline['acs_username'] ?? null), $this->str($target['acs_username'] ?? null))
+                || ($hasExplicitPassword && ! $this->same($this->str($baseline['acs_password'] ?? null), $explicitPassword))
+            )) {
                 $lines[] = $this->acsLine($target);
                 $changes[] = $this->change('TR069 ACS', $this->str($baseline['acs_url'] ?? null), $this->str($target['acs_url'] ?? null));
             }
@@ -600,11 +614,16 @@ class ZteOnuReconfigureScriptBuilder
      */
     private function acsLine(array $target): string
     {
+        $password = $this->str($target['acs_password'] ?? '');
+        if ($password === AcsSetting::PASSWORD_REUSE) {
+            throw new RuntimeException('ACS password sentinel cannot be emitted in a CLI script.');
+        }
+
         return sprintf(
             'tr069-mgmt 1 acs %s validate basic username %s password %s',
             $this->str($target['acs_url'] ?? ''),
             $this->str($target['acs_username'] ?? ''),
-            $this->str($target['acs_password'] ?? ''),
+            $password,
         );
     }
 

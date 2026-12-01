@@ -3,6 +3,7 @@
 namespace App\Services\Snmp;
 
 use App\Models\SnmpOlt;
+use App\Support\OltTargetGuard;
 use RuntimeException;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
@@ -26,6 +27,8 @@ class GoSnmpPoller
      */
     public function poll(SnmpOlt $olt, bool $includeRx, ?float $processTimeout = null): array
     {
+        OltTargetGuard::assertAllowed($olt);
+
         if ($olt->snmp_version === 'v3') {
             throw new RuntimeException(__('olt.go_poller_v3_unsupported'));
         }

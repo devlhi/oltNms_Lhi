@@ -14,6 +14,8 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 use Laravel\Sanctum\HasApiTokens;
 
 class User extends Authenticatable
@@ -78,6 +80,53 @@ class User extends Authenticatable
     public function auditTitle(): string
     {
         return (string) $this->name;
+    }
+
+    /** Change credentials and revoke every mobile/API session atomically. */
+    public function changePassword(string $password): void
+    {
+        $this->getConnection()->transaction(function () use ($password): void {
+            $this->forceFill([
+                'password' => Hash::make($password),
+                'remember_token' => Str::random(60),
+            ])->save();
+
+            $this->revokeApiTokens();
+        });
+    }
+
+    public function revokeApiTokens(): void
+    {
+        // Include legacy push registrations that have no access-token association.
+        FcmDeviceToken::query()->where('user_id', $this->getKey())->delete();
+        $this->tokens()->delete();
+    }
+
+    public function isLastAdmin(): bool
+    {
+        if (! $this->isAdmin()) {
+            return false;
+        }
+
+        // Lock the same ordered admin set during transactional account deletion.
+        return static::query()
+            ->where('role', UserRole::Admin->value)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get(['id'])
+            ->where('id', '!=', $this->getKey())
+            ->isEmpty();
+    }
+
+    /** Call inside the transaction that deletes the account. */
+    public function cleanupForDeletion(): void
+    {
+        $this->revokeApiTokens();
+
+        // Private OLT owners have no FK; return their devices to the global pool.
+        SnmpOlt::withoutGlobalScopes()
+            ->where('owner_user_id', $this->getKey())
+            ->update(['owner_user_id' => null]);
     }
 
     /**

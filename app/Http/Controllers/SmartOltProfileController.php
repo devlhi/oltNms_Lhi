@@ -34,7 +34,9 @@ class SmartOltProfileController extends Controller
 
         if ($request->boolean('execute_cli')) {
             $this->assertZteProfileCli($olt);
-            $executor->execute($olt, $script);
+            if ($failure = $this->executeProfileCli($olt, $script, $executor)) {
+                return $failure;
+            }
         }
 
         SmartOltProfile::updateOrCreate(
@@ -64,7 +66,9 @@ class SmartOltProfileController extends Controller
 
         if ($request->boolean('execute_cli')) {
             $this->assertZteProfileCli($olt);
-            $executor->execute($olt, $script);
+            if ($failure = $this->executeProfileCli($olt, $script, $executor)) {
+                return $failure;
+            }
         }
 
         $profile->update($data);
@@ -80,7 +84,9 @@ class SmartOltProfileController extends Controller
 
         if ($request->boolean('execute_cli')) {
             $this->assertZteProfileCli($olt);
-            $executor->execute($olt, $catalog->buildScript('delete', $profile->toArray()));
+            if ($failure = $this->executeProfileCli($olt, $catalog->buildScript('delete', $profile->toArray()), $executor)) {
+                return $failure;
+            }
         }
 
         $profile->delete();
@@ -105,6 +111,24 @@ class SmartOltProfileController extends Controller
                 ->route('smartolt.profiles.index', $olt)
                 ->with('error', __('flash.profile_sync_failed').$exception->getMessage());
         }
+    }
+
+    private function executeProfileCli(SnmpOlt $olt, string $script, ZteCliProvisioningExecutor $executor): ?RedirectResponse
+    {
+        try {
+            $result = $executor->execute($olt, $script);
+            if ($result['ok'] ?? false) {
+                return null;
+            }
+
+            $error = $result['error'] ?? __('olt.cli_exec_failed');
+        } catch (\Throwable $exception) {
+            $error = $exception->getMessage();
+        }
+
+        return redirect()
+            ->route('smartolt.profiles.index', $olt)
+            ->with('error', __('flash.cli_error_prefix').$error);
     }
 
     /**

@@ -3,7 +3,9 @@
 namespace App\Services\CData\Concerns;
 
 use App\Models\SnmpOlt;
+use App\Support\CliCredentials;
 use App\Support\OltTargetGuard;
+use App\Support\Telnet\TelnetIacFilter;
 use RuntimeException;
 
 /**
@@ -18,8 +20,10 @@ trait InteractsWithCDataCli
         'command rejected', 'permission denied', 'authorization failed', 'not support',
         'operation failed', 'failure:', '% bad', '% invalid', '% command', '% there is no',
         // FD1608S V3 (29 Sep 2026): `% Command incomplete.` & `Incorrect F/S parameters [0/0/1]!`.
-        'command incomplete', 'incorrect f/s',
+        'command incomplete', 'incorrect f/s', 'error:',
     ];
+
+    private ?TelnetIacFilter $cliIacFilter = null;
 
     /**
      * Buka telnet, login, masuk level enable. Pemanggil wajib fclose() di finally.
@@ -32,6 +36,7 @@ trait InteractsWithCDataCli
             throw new RuntimeException(__('cdata.cli_telnet_only'));
         }
 
+        CliCredentials::assertSafe($olt);
         OltTargetGuard::assertAllowed($olt);
 
         $connection = @fsockopen($olt->ip, (int) ($olt->cli_port ?: 23), $errno, $errstr, 10);
@@ -41,14 +46,27 @@ trait InteractsWithCDataCli
 
         stream_set_timeout($connection, 2);
         stream_set_blocking($connection, false);
+        $this->cliIacFilter = new TelnetIacFilter;
 
-        $this->cliReadUntil($connection, '/(user ?name|login|username)\s*:\s*$/i', 8);
-        fwrite($connection, $olt->cli_username."\r\n");
-        $this->cliReadUntil($connection, '/(password|passwd)\s*:\s*$/i', 8);
-        fwrite($connection, ((string) $olt->cli_password)."\r\n");
-        $this->cliReadUntil($connection, '/[\w\-.]+\s*[>#]\s*$/', 8);
-        fwrite($connection, "enable\r\n");
-        $this->cliReadUntil($connection, '/#\s*$/', 6);
+        try {
+            $this->cliReadUntil($connection, '/(user ?name|login|username)\s*:\s*$/i', 8);
+            fwrite($connection, $olt->cli_username."\r\n");
+            $this->cliReadUntil($connection, '/(password|passwd)\s*:\s*$/i', 8);
+            fwrite($connection, ((string) $olt->cli_password)."\r\n");
+            $loginOut = $this->cliReadUntil($connection, '/[\w\-.]+\s*[>#]\s*$/', 8);
+            if (! str_ends_with(rtrim($loginOut), '#')) {
+                fwrite($connection, "enable\r\n");
+                $enableOut = $this->cliReadUntil($connection, '/#\s*$/', 6);
+                if (($err = $this->cliDetectError($enableOut)) !== null) {
+                    throw new RuntimeException(__('cdata.cli_rejected', ['command' => 'enable', 'error' => $err]));
+                }
+            }
+        } catch (\Throwable $exception) {
+            $this->cliIacFilter = null;
+            fclose($connection);
+
+            throw $exception;
+        }
 
         return $connection;
     }
@@ -79,32 +97,53 @@ trait InteractsWithCDataCli
         while (microtime(true) - $start < $max) {
             $chunk = fread($connection, 8192);
 
-            if ($chunk === '' || $chunk === false) {
+            if ($chunk === false) {
+                throw new RuntimeException(__('olt.cli_read_failed'));
+            }
+
+            if ($chunk === '') {
+                if (feof($connection)) {
+                    throw new RuntimeException(__('olt.cli_read_eof'));
+                }
+
+                if (stream_get_meta_data($connection)['timed_out'] ?? false) {
+                    throw new RuntimeException(__('olt.cli_read_timeout'));
+                }
+
                 usleep(30_000);
 
                 continue;
             }
 
-            $buffer .= $chunk;
+            $filter = $this->cliIacFilter ??= new TelnetIacFilter;
+            [$clean, $reply] = $filter->feed($chunk);
+            if ($reply !== '') {
+                @fwrite($connection, $reply);
+            }
+            if ($clean === '') {
+                continue;
+            }
 
-            if ($answerPager && preg_match('/--\s*more\s*--|press any key|\(more\)|next page/i', $chunk)) {
+            $buffer .= $clean;
+
+            if ($answerPager && preg_match('/--\s*more\s*--|press any key|\(more\)|next page/i', $clean)) {
                 fwrite($connection, ' ');
 
                 continue;
             }
 
-            if ($answerConfirm && preg_match('/\[y\/n\]|\(y\/n\)|\byes\/no\b|are you sure|confirm/i', $chunk)) {
+            if ($answerConfirm && preg_match('/\[y\/n\]|\(y\/n\)|\byes\/no\b|are you sure|confirm/i', $clean)) {
                 fwrite($connection, "y\r\n");
 
                 continue;
             }
 
             if (preg_match($promptRegex, substr($buffer, -160))) {
-                break;
+                return $buffer;
             }
         }
 
-        return $buffer;
+        throw new RuntimeException(__('olt.cli_read_timeout'));
     }
 
     protected function cliDetectError(string $output): ?string

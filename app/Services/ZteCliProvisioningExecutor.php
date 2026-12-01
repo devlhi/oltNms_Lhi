@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\SnmpOlt;
+use App\Support\CliCredentials;
 use App\Support\CliOutputSanitizer;
 use App\Support\OltTargetGuard;
 use RuntimeException;
@@ -57,6 +58,7 @@ class ZteCliProvisioningExecutor
             throw new RuntimeException(__('olt.cli_save_credentials_missing'));
         }
 
+        CliCredentials::assertSafe($olt);
         OltTargetGuard::assertAllowed($olt);
 
         $port = $olt->cli_port ?: $olt->defaultCliPort();
@@ -79,10 +81,9 @@ class ZteCliProvisioningExecutor
             fwrite($connection, "write\n");
             // Ambang jeda 75s > durasi hening write (~30s) → hanya prompt yang menghentikan
             // pembacaan; batas keras 120s sebagai jaring pengaman bila OLT ngadat.
-            $output .= $this->readUntilIdle($connection, 75.0, true, 120);
+            $output .= $this->readUntilIdle($connection, 75.0, true, 120, true);
 
-            fwrite($connection, "exit\n");
-            $output .= $this->readUntilIdle($connection, 0.8, false, 10);
+            $output .= $this->logout($connection);
         } catch (\Throwable $e) {
             $sessionError = $this->cliSessionError($olt, $e);
         } finally {
@@ -126,6 +127,7 @@ class ZteCliProvisioningExecutor
             throw new RuntimeException(__('olt.cli_exec_credentials_missing'));
         }
 
+        CliCredentials::assertSafe($olt);
         OltTargetGuard::assertAllowed($olt);
 
         $port = $olt->cli_port ?: $olt->defaultCliPort();
@@ -154,13 +156,7 @@ class ZteCliProvisioningExecutor
                     : $this->readUntilIdle($connection, 1.25, $autoConfirmYes, 45, $waitForPrompt);
             }
 
-            fwrite($connection, "exit\n");
-            $output .= $this->readUntilIdle($connection, 0.8, false, 10);
-
-            if (preg_match('/confirm to logout without saving|yes\/no|y\/n/i', $output)) {
-                fwrite($connection, "no\n");
-                $output .= $this->readUntilIdle($connection, 0.8, false, 10);
-            }
+            $output .= $this->logout($connection);
         } catch (\Throwable $e) {
             // OLT memutus telnet di tengah sesi (mis. broken pipe saat write, telnet
             // diblokir ACL manajemen, atau daemon telnet OLT tidak aktif) — ubah jadi
@@ -187,15 +183,16 @@ class ZteCliProvisioningExecutor
      */
     private function login($connection, SnmpOlt $olt): string
     {
-        $output = $this->readUntilIdle($connection);
-        $lower = strtolower($output);
+        $response = $this->readUntilIdle($connection, expectedPromptRegex: '/(?:user ?name|login|password|passwd)\s*:\s*$/i');
+        $output = $response;
 
-        if (str_contains($lower, 'login') || str_contains($lower, 'username')) {
+        if (preg_match('/(?:user ?name|login)\s*:\s*$/i', $response)) {
             fwrite($connection, $olt->cli_username."\n");
-            $output .= $this->readUntilIdle($connection);
+            $response = $this->readUntilIdle($connection, expectedPromptRegex: '/(?:password|passwd)\s*:\s*$/i');
+            $output .= $response;
         }
 
-        if (str_contains(strtolower($output), 'password')) {
+        if ($this->hasPasswordPrompt($response)) {
             fwrite($connection, $olt->cli_password."\n");
             $output .= $this->readUntilIdle($connection);
         }
@@ -222,21 +219,44 @@ class ZteCliProvisioningExecutor
         }
 
         fwrite($connection, "enable\n");
-        $output = "\n> enable\n".$this->readUntilIdle($connection);
+        $passwordPrompt = '/(?:password|passwd)\s*:\s*$/i';
+        $output = "\n> enable\n".$this->readUntilIdle($connection, expectedPromptRegex: $passwordPrompt);
 
         // Sebagian firmware meminta password enable; ZTE lazimnya menerima password CLI yang sama.
         // Deteksi HARUS di ekor output (prompt `Password:`), bukan `str_contains` — banner login
         // firmware ini memuat kata "password" ("% The password is not strong …").
         if ($this->hasPasswordPrompt($output)) {
             fwrite($connection, $olt->cli_password."\n");
-            $output .= $this->readUntilIdle($connection);
+            $output .= $this->readUntilIdle($connection, expectedPromptRegex: $passwordPrompt);
 
             // Password enable ditolak → OLT mengulang prompt. Kosongkan dengan baris kosong
             // supaya perintah berikutnya tidak ikut termakan sebagai percobaan password.
             for ($i = 0; $i < 2 && $this->hasPasswordPrompt($output); $i++) {
                 fwrite($connection, "\n");
-                $output .= $this->readUntilIdle($connection);
+                $output .= $this->readUntilIdle($connection, expectedPromptRegex: $passwordPrompt);
             }
+        }
+
+        if ($this->hasPasswordPrompt($output)) {
+            throw new RuntimeException(__('olt.cli_login_failed'));
+        }
+
+        return $output;
+    }
+
+    /** @param resource $connection */
+    private function logout($connection): string
+    {
+        fwrite($connection, "exit\n");
+        $output = $this->readUntilIdle(
+            $connection, 0.8, false, 10,
+            expectedPromptRegex: '/(?:confirm to logout without saving|yes\/no|y\/n)[^\r\n]*$/i',
+            allowEof: true,
+        );
+
+        if (preg_match('/confirm to logout without saving|yes\/no|y\/n/i', $output)) {
+            fwrite($connection, "no\n");
+            $output .= $this->readUntilIdle($connection, 0.8, false, 10, allowEof: true);
         }
 
         return $output;
@@ -258,70 +278,73 @@ class ZteCliProvisioningExecutor
     }
 
     /**
-     * Baca output telnet sampai "selesai". Selesai dideteksi bila prompt CLI muncul (cepat) atau
-     * output sudah sunyi (tak ada data) selama $quietSeconds. Batas $maxTotalSeconds adalah pengaman
-     * keras absolut agar output raksasa / OLT ngadat tak menggantung proses selamanya.
-     *
-     * PENTING: patokan berhenti adalah INAKTIVITAS (jeda sejak data terakhir), BUKAN total waktu.
-     * Selama data masih mengalir (mis. `show running-config` seluruh OLT via `terminal length 0`
-     * yang bisa puluhan detik tanpa jeda pager), pembacaan terus berlanjut dan tak terpotong.
+     * A command is complete only once a CLI prompt returns. Login/enable may additionally expect
+     * a credential prompt; only the explicit logout path accepts EOF. Idle and hard deadlines
+     * without a prompt are failures, never successful partial output.
      *
      * @param  resource  $connection
      */
-    private function readUntilIdle($connection, float $quietSeconds = 1.25, bool $autoConfirmYes = false, int $maxTotalSeconds = 45, bool $waitForPrompt = false): string
+    private function readUntilIdle($connection, float $quietSeconds = 1.25, bool $autoConfirmYes = false, float $maxTotalSeconds = 45, bool $waitForPrompt = false, ?string $expectedPromptRegex = null, bool $allowEof = false): string
     {
         $output = '';
         $hardStart = microtime(true);
-        $lastRead = microtime(true);
+        $lastRead = $hardStart;
         $confirms = 0;
 
         while (true) {
             $now = microtime(true);
-
-            // Pengaman keras absolut (bukan patokan normal — hanya jaring pengaman).
             if (($now - $hardStart) >= $maxTotalSeconds) {
-                break;
+                throw new RuntimeException(__('olt.cli_read_timeout'));
             }
 
             $chunk = fread($connection, 8192);
+            if ($chunk === false) {
+                throw new RuntimeException(__('olt.cli_read_failed'));
+            }
 
-            if ($chunk === false || $chunk === '') {
-                // Prompt terlihat & sudah sedikit sunyi → output selesai.
-                if ($output !== '' && $this->hasCliPrompt($output) && ($now - $lastRead) >= 0.25) {
-                    break;
+            if ($chunk === '') {
+                // A prompt must precede closure; silence or truncated output cannot prove success.
+                if (feof($connection)) {
+                    if ($allowEof) {
+                        return $this->stripPagerPrompts($output);
+                    }
+
+                    throw new RuntimeException(__('olt.cli_read_eof'));
                 }
 
-                // Sunyi cukup lama → anggap selesai (patokan utama end-of-output). DILEWATI saat
-                // $waitForPrompt: output besar seperti `show running-config | include …` bisa JEDA
-                // >quiet di tengah stream (OLT memproses config) — berhenti di situ = truncation.
-                // Maka tunggu prompt CLI kembali (di atas) / cap; jangan berhenti karena jeda saja.
-                if (! $waitForPrompt && $output !== '' && ($now - $lastRead) >= $quietSeconds) {
-                    break;
+                if ((stream_get_meta_data($connection)['timed_out'] ?? false)
+                    || (! $waitForPrompt && $output !== '' && ($now - $lastRead) >= $quietSeconds)) {
+                    throw new RuntimeException(__('olt.cli_read_timeout'));
                 }
 
-                usleep(150000);
+                usleep(30_000);
 
                 continue;
             }
 
             $output .= $chunk;
-            $lastRead = microtime(true); // ada data → reset timer inaktivitas (mencegah truncation di stream panjang)
+            $lastRead = microtime(true);
 
             if ($this->hasPagerPrompt($output)) {
                 fwrite($connection, "\n");
                 $output = $this->stripPagerPrompts($output);
-                $lastRead = microtime(true);
+
+                continue;
             }
 
             if ($autoConfirmYes && $confirms < 3 && $this->hasConfirmPrompt($output)) {
                 fwrite($connection, "y\n");
                 $confirms++;
                 $output = $this->stripConfirmPrompts($output);
-                $lastRead = microtime(true);
+
+                continue;
+            }
+
+            if ($this->hasCliPrompt($output) || $this->hasUserModePrompt($output)
+                || ($expectedPromptRegex !== null && preg_match($expectedPromptRegex, $output))) {
+                return $this->stripPagerPrompts($output);
             }
         }
-
-        return $this->stripPagerPrompts($output);
     }
 
     /**
@@ -417,12 +440,12 @@ class ZteCliProvisioningExecutor
 
     private function hasCliPrompt(string $output): bool
     {
-        return preg_match('/[\r\n][A-Za-z0-9_.()\/-]+(?:\(config[^\)]*\))?#\s*$/', $output) === 1;
+        return preg_match('/(?:^|[\r\n])[A-Za-z0-9_.()\/-]+(?:\(config[^\)]*\))?#[ \t]*$/', rtrim($output, "\r\n")) === 1;
     }
 
     private function hasPasswordPrompt(string $output): bool
     {
-        return preg_match('/password\s*:\s*$/i', rtrim($output)) === 1;
+        return preg_match('/(?:password|passwd)\s*:\s*$/i', rtrim($output)) === 1;
     }
 
     /**

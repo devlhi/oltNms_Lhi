@@ -8,6 +8,7 @@ use App\Models\SnmpOlt;
 use App\Services\OltPortLabelService;
 use App\Support\SmartOltSupport;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 
 /**
  * Read-only API inventaris & status OLT (data dari snapshot polling terakhir,
@@ -17,10 +18,18 @@ class OltController extends Controller
 {
     /**
      * GET /api/v1/olts — daftar seluruh OLT dengan ringkasan status.
+     * Opsional: `?ip=10.x.x.x` untuk memfilter exact-match alamat IP OLT.
      */
-    public function index(): JsonResponse
+    public function index(Request $request): JsonResponse
     {
-        $olts = SnmpOlt::query()->orderBy('name')->get();
+        $query = SnmpOlt::query()->orderBy('name');
+
+        $ip = trim((string) $request->query('ip', ''));
+        if ($ip !== '') {
+            $query->where('ip', $ip);
+        }
+
+        $olts = $query->get();
 
         return response()->json([
             'data' => $olts->map(fn (SnmpOlt $olt) => $this->summary($olt))->all(),

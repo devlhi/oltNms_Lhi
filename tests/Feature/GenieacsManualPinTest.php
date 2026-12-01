@@ -492,7 +492,11 @@ class GenieacsManualPinTest extends TestCase
         $this->actingAs($operator);
 
         $ids = array_column($this->pins()->search('warga'), 'device_id');
-        $this->assertSame(['dev-bebas'], $ids);
+        $this->assertSame([], $ids);
+
+        $unmatched = $this->pins()->pin('dev-bebas', $mine, 1, 1, 1, $operator->id);
+        $this->assertFalse($unmatched['ok']);
+        $this->assertNull(GenieacsDeviceMap::where('device_id', 'dev-bebas')->firstOrFail()->snmp_olt_id);
 
         $result = $this->pins()->pin('dev-lain', $mine, 1, 1, 1, $operator->id);
         $this->assertFalse($result['ok']);

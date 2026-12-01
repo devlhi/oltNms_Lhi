@@ -9,11 +9,13 @@ use App\Models\FcmDeviceToken;
 use App\Models\FcmSetting;
 use App\Models\GeneralSetting;
 use App\Models\GenieacsCredential;
+use App\Models\SnmpOlt;
 use App\Models\TelegramSetting;
 use App\Models\User;
 use App\Services\Fcm\FcmAlarmNotifier;
 use App\Services\Telegram\TelegramNotifier;
 use App\Services\Telegram\TelegramWebhookManager;
+use App\Support\ApiAbilities;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -22,12 +24,19 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
 use Laravel\Sanctum\PersonalAccessToken;
 
 class SettingsController extends Controller
 {
+    private const API_DEFAULT_PRESET = 'goradius';
+
+    private const API_CUSTOM_PRESET = 'custom';
+
+    private const API_MAX_EXPIRES_DAYS = 3650;
+
     public function edit(Request $request): Response
     {
         $setting = TelegramSetting::instance();
@@ -45,6 +54,12 @@ class SettingsController extends Controller
                 // Token plain-text hanya tampil sekali (flash setelah dibuat).
                 'new_token' => $request->session()->get('apiToken'),
                 'tokens' => $this->apiTokensPayload($request),
+                // Pilihan izin & cakupan OLT untuk form "Buat API Key".
+                'permissions' => $this->apiPermissionOptions(),
+                'presets' => $this->apiPresetOptions(),
+                'default_preset' => self::API_DEFAULT_PRESET,
+                'olts' => $this->apiOltOptions(),
+                'max_expires_days' => self::API_MAX_EXPIRES_DAYS,
             ],
             'general' => [
                 'app_name' => $general->app_name ?? GeneralSetting::DEFAULT_NAME,
@@ -107,8 +122,10 @@ class SettingsController extends Controller
     }
 
     /**
-     * Terbitkan token API (Sanctum) milik user yang sedang login.
-     * Plain-text token hanya dikirim balik sekali via flash.
+     * Terbitkan API key (Sanctum) milik user yang sedang login, dengan izin & cakupan OLT
+     * EKSPLISIT. Tidak ada default wildcard: key baru wajib memilih OLT tertentu atau
+     * mencentang "semua OLT" secara sadar. Plain-text token hanya dikirim balik sekali via
+     * flash dan tidak pernah dicatat.
      */
     public function createApiToken(Request $request): RedirectResponse
     {
@@ -117,11 +134,59 @@ class SettingsController extends Controller
             return back()->with('error', __('flash.api_disabled'));
         }
 
+        $presets = $this->apiPresets();
+        $grantable = $this->grantablePermissions();
+        // OLT yang benar-benar terlihat oleh user ini (global scope Partner/Demo tetap berlaku).
+        $visibleOltIds = $this->visibleOltIds();
+
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:60'],
+            'preset' => ['required', 'string', Rule::in([...array_keys($presets), self::API_CUSTOM_PRESET])],
+            'permissions' => ['exclude_unless:preset,'.self::API_CUSTOM_PRESET, 'required', 'array', 'min:1'],
+            'permissions.*' => ['exclude_unless:preset,'.self::API_CUSTOM_PRESET, 'string', 'distinct', Rule::in($grantable)],
+            // Wajib dikirim eksplisit (true/false) — field absen TIDAK pernah berarti "semua OLT".
+            'all_olts' => ['required', 'boolean'],
+            'olt_ids' => ['array', 'max:1000'],
+            'olt_ids.*' => ['integer', 'distinct', Rule::in($visibleOltIds)],
+            'expires_days' => ['nullable', 'integer', 'between:1,'.self::API_MAX_EXPIRES_DAYS],
         ]);
 
-        $token = $request->user()->createToken($validated['name']);
+        $allOlts = $request->boolean('all_olts');
+        $oltIds = array_values(array_map('intval', $validated['olt_ids'] ?? []));
+        $preset = $validated['preset'];
+
+        if ($allOlts && $oltIds !== []) {
+            throw ValidationException::withMessages([
+                'olt_ids' => 'Clear selected OLTs when granting access to all OLTs.',
+            ]);
+        }
+
+        if (! $allOlts && $oltIds === []) {
+            throw ValidationException::withMessages([
+                'olt_ids' => 'Select at least one OLT or explicitly enable access to all OLTs.',
+            ]);
+        }
+
+        $permissions = $preset === self::API_CUSTOM_PRESET
+            ? array_values(array_unique($validated['permissions']))
+            : array_values($presets[$preset]);
+
+        // Wildcard (akses penuh) hanya lewat preset "full" + centang semua OLT secara eksplisit.
+        if (in_array('*', $permissions, true) && ! $allOlts) {
+            throw ValidationException::withMessages([
+                'all_olts' => 'Full access requires explicitly enabling access to all OLTs.',
+            ]);
+        }
+
+        $expiresAt = isset($validated['expires_days'])
+            ? now()->addDays((int) $validated['expires_days'])
+            : null;
+
+        $token = $request->user()->createToken(
+            $validated['name'],
+            ApiAbilities::forToken($permissions, $oltIds, $allOlts),
+            $expiresAt,
+        );
 
         return back()
             ->with('apiToken', $token->plainTextToken)
@@ -217,15 +282,134 @@ class SettingsController extends Controller
             return [];
         }
 
-        return $request->user()->tokens()
+        $tokens = $request->user()->tokens()
             ->latest()
-            ->get(['id', 'name', 'last_used_at', 'created_at'])
-            ->map(fn ($t) => [
-                'id' => $t->id,
-                'name' => $t->name,
-                'last_used_at' => $t->last_used_at?->toIso8601String(),
-                'created_at' => $t->created_at?->toIso8601String(),
+            ->get(['id', 'name', 'abilities', 'expires_at', 'last_used_at', 'created_at']);
+
+        $describedById = [];
+        $referencedOltIds = [];
+        foreach ($tokens as $token) {
+            $described = ApiAbilities::describeToken($token);
+            $describedById[$token->id] = $described;
+            foreach ($described['olt_ids'] ?? [] as $oltId) {
+                $referencedOltIds[] = (int) $oltId;
+            }
+        }
+
+        // Nama OLT hanya dari OLT yang terlihat oleh user (global scope tetap aktif).
+        $oltNames = [];
+        if ($referencedOltIds !== [] && Schema::hasTable('snmp_olts')) {
+            $oltNames = SnmpOlt::query()
+                ->whereIn('id', array_values(array_unique($referencedOltIds)))
+                ->pluck('name', 'id')
+                ->all();
+        }
+
+        return $tokens->map(function (PersonalAccessToken $token) use ($describedById, $oltNames): array {
+            $described = $describedById[$token->id];
+            $oltIds = array_values(array_map('intval', $described['olt_ids'] ?? []));
+
+            return [
+                'id' => $token->id,
+                'name' => $token->name,
+                'abilities' => array_values($described['abilities'] ?? []),
+                'is_wildcard' => ApiAbilities::isWildcard($token),
+                'olt_scope_mode' => (string) ($described['olt_scope_mode'] ?? 'none'),
+                'olt_ids' => $oltIds,
+                'olts' => array_map(
+                    fn (int $id): array => ['id' => $id, 'name' => $oltNames[$id] ?? null],
+                    $oltIds,
+                ),
+                'expires_at' => $token->expires_at?->toIso8601String(),
+                'is_expired' => $token->expires_at !== null && $token->expires_at->isPast(),
+                'last_used_at' => $token->last_used_at?->toIso8601String(),
+                'created_at' => $token->created_at?->toIso8601String(),
+            ];
+        })->values()->all();
+    }
+
+    /**
+     * Daftar izin bernama yang dapat dipilih secara eksplisit (selalu mengecualikan `*`).
+     *
+     * @return list<string>
+     */
+    private function grantablePermissions(): array
+    {
+        return array_values(array_filter(
+            ApiAbilities::permissions(),
+            fn (mixed $ability): bool => is_string($ability) && $ability !== '' && $ability !== '*',
+        ));
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function apiPermissionOptions(): array
+    {
+        return $this->grantablePermissions();
+    }
+
+    /**
+     * @return array<string, list<string>>
+     */
+    private function apiPresets(): array
+    {
+        $normalized = [];
+        foreach (ApiAbilities::presets() as $key => $abilities) {
+            if (! is_string($key) || ! is_array($abilities)) {
+                continue;
+            }
+            $normalized[$key] = array_values(array_filter($abilities, 'is_string'));
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * @return array<string, list<string>>
+     */
+    private function apiPresetOptions(): array
+    {
+        return $this->apiPresets();
+    }
+
+    /**
+     * OLT yang boleh dipilih sebagai cakupan token oleh user yang sedang login.
+     *
+     * @return array<int, array{id: int, name: string, ip: string, vendor: ?string}>
+     */
+    private function apiOltOptions(): array
+    {
+        if (! Schema::hasTable('snmp_olts')) {
+            return [];
+        }
+
+        return SnmpOlt::query()
+            ->orderBy('name')
+            ->get(['id', 'name', 'ip', 'vendor'])
+            ->map(fn (SnmpOlt $olt): array => [
+                'id' => (int) $olt->id,
+                'name' => (string) $olt->name,
+                'ip' => (string) $olt->ip,
+                'vendor' => $olt->vendor,
             ])
+            ->values()
+            ->all();
+    }
+
+    /**
+     * @return list<int>
+     */
+    private function visibleOltIds(): array
+    {
+        if (! Schema::hasTable('snmp_olts')) {
+            return [];
+        }
+
+        return SnmpOlt::query()
+            ->pluck('id')
+            ->map(fn ($id): int => (int) $id)
+            ->values()
             ->all();
     }
 

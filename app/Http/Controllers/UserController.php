@@ -95,7 +95,7 @@ class UserController extends Controller
         $data = $request->validate($this->rules($user));
 
         // Cegah admin terakhir menurunkan rolenya sendiri sehingga sistem terkunci.
-        if ($user->isAdmin() && $data['role'] !== UserRole::Admin->value && $this->isLastAdmin($user)) {
+        if ($user->isAdmin() && $data['role'] !== UserRole::Admin->value && $user->isLastAdmin()) {
             return back()->with('error', __('flash.cant_demote_last_admin'));
         }
 
@@ -104,10 +104,16 @@ class UserController extends Controller
         $user->role = $data['role'];
 
         if (! empty($data['password'])) {
-            $user->password = Hash::make($data['password']);
-        }
+            $user->changePassword($data['password']);
 
-        $user->save();
+            // Route binding may yield a different instance than the active guard.
+            // Keep only an admin's own password-changing web session current.
+            if ($user->is($request->user())) {
+                $request->user()->refresh();
+            }
+        } else {
+            $user->save();
+        }
 
         $this->syncPartnerOlts($user, $data);
 
@@ -159,26 +165,15 @@ class UserController extends Controller
             return back()->with('error', __('flash.cant_delete_self'));
         }
 
-        if ($user->isAdmin() && $this->isLastAdmin($user)) {
-            return back()->with('error', __('flash.cant_delete_last_admin'));
-        }
+        return DB::transaction(function () use ($user): RedirectResponse {
+            if ($user->isLastAdmin()) {
+                return back()->with('error', __('flash.cant_delete_last_admin'));
+            }
 
-        // OLT privat milik user yang dihapus dikembalikan ke pool global (owner_user_id
-        // null) agar tak jadi yatim/tak terlihat siapa pun. Pivot olt_user cascade otomatis.
-        SnmpOlt::withoutGlobalScopes()
-            ->where('owner_user_id', $user->id)
-            ->update(['owner_user_id' => null]);
+            $user->cleanupForDeletion();
+            $user->delete();
 
-        $user->delete();
-
-        return back()->with('success', __('flash.user_deleted'));
-    }
-
-    private function isLastAdmin(User $user): bool
-    {
-        return User::query()
-            ->where('role', UserRole::Admin->value)
-            ->where('id', '!=', $user->id)
-            ->doesntExist();
+            return back()->with('success', __('flash.user_deleted'));
+        });
     }
 }

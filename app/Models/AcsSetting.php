@@ -4,8 +4,10 @@ namespace App\Models;
 
 use App\Models\Concerns\Auditable;
 use App\Services\Genieacs\GenieacsDeviceSyncService;
+use App\Support\SmartOltSupport;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Endpoint ACS / TR069 yang dipakai fitur "Aktifkan TR069 Massal" (ZTE).
@@ -69,46 +71,104 @@ class AcsSetting extends Model
         return ! $olt->is_demo && $olt->owner_user_id === null;
     }
 
+    /** Non-secret validation marker; never a password that may reach an OLT. */
+    public const PASSWORD_REUSE = '__saved_acs_password__';
+
     /**
-     * Isi `acs_password` dari pengaturan server bila payload tidak membawanya.
-     *
-     * Password ACS tidak pernah dikirim ke browser/klien; form hanya
-     * tahu `acs_password_set`. Bila operator sengaja mengetik password lain, nilai
-     * itu dipakai apa adanya. Untuk OLT yang tidak dilayani ACS ini (OLT privat
-     * partner, OLT demo) tidak ada yang diisikan — lihat {@see resolved()}.
+     * Resolve only into local, validated data, never into Request/old input. The saved
+     * secret belongs to one exact URL + username pair on an eligible OLT, including
+     * global OLTs assigned to partners. Previews need only an inert placeholder.
      *
      * @param  array<string, mixed>  $data
      * @return array<string, mixed>
      */
-    public static function fillPassword(array $data, string $key = 'acs_password', ?SnmpOlt $olt = null): array
+    public static function fillPassword(array $data, string $key = 'acs_password', ?SnmpOlt $olt = null, bool $preview = false): array
     {
-        if (($data[$key] ?? '') === '' || $data[$key] === null) {
-            $resolved = static::resolved($olt)['password'];
-            if ($resolved !== '') {
-                $data[$key] = $resolved;
+        $context = static::passwordContext($data, $key);
+        $password = data_get($data, $key);
+        $isSentinel = is_string($password) && trim($password) === self::PASSWORD_REUSE;
+
+        if (! static::needsPassword($context, $olt)) {
+            if ($isSentinel) {
+                data_set($data, $key, '');
             }
+
+            return $data;
         }
+
+        if ($isSentinel && ! static::canReusePassword($context, $olt)) {
+            throw ValidationException::withMessages([$key => __('flash.acs_password_required')]);
+        }
+
+        if ($preview) {
+            data_set($data, $key, '********');
+
+            return $data;
+        }
+
+        if (is_string($password) && preg_match('/^\*+\z/', trim($password)) === 1) {
+            throw ValidationException::withMessages([$key => __('flash.acs_password_required')]);
+        }
+
+        if (filled($password) && ! $isSentinel) {
+            return $data;
+        }
+
+        if (! static::canReusePassword($context, $olt)) {
+            throw ValidationException::withMessages([$key => __('flash.acs_password_required')]);
+        }
+
+        data_set($data, $key, static::resolved($olt)['password']);
 
         return $data;
     }
 
-    /**
-     * Versi {@see fillPassword()} untuk request form (di-merge sebelum validasi).
-     */
-    public static function fillRequestPassword(Request $request, string $key = 'acs_password', ?SnmpOlt $olt = null): void
+    /** Only a non-secret sentinel may be merged before validation (including nested config). */
+    public static function fillRequestPassword(Request $request, string $key = 'acs_password', ?SnmpOlt $olt = null, bool $preview = false): void
     {
-        $filled = static::fillPassword([$key => $request->input($key)], $key, $olt);
+        $context = static::passwordContext($request->all(), $key);
 
-        if (($filled[$key] ?? '') !== '' && $filled[$key] !== $request->input($key)) {
-            if (str_contains($key, '.')) {
-                [$parent, $child] = explode('.', $key, 2);
-                $nested = (array) $request->input($parent, []);
-                $nested[$child] = $filled[$key];
-                $request->merge([$parent => $nested]);
-            } else {
-                $request->merge([$key => $filled[$key]]);
-            }
+        if (filled($request->input($key)) || ! static::needsPassword($context, $olt)
+            || ! static::canReusePassword($context, $olt)) {
+            return;
         }
+
+        $data = [];
+        if (str_contains($key, '.')) {
+            $parent = explode('.', $key, 2)[0];
+            $data[$parent] = (array) $request->input($parent, []);
+        }
+        data_set($data, $key, self::PASSWORD_REUSE);
+        $request->merge($data);
+    }
+
+    /** @param array<string, mixed> $data */
+    private static function passwordContext(array $data, string $key): array
+    {
+        $dot = strrpos($key, '.');
+
+        return $dot === false ? $data : (array) data_get($data, substr($key, 0, $dot), []);
+    }
+
+    /** @param array<string, mixed> $data */
+    private static function needsPassword(array $data, ?SnmpOlt $olt): bool
+    {
+        return ($olt !== null && SmartOltSupport::isC600($olt))
+            || filter_var($data['tr069_enabled'] ?? $data['tr069'] ?? false, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /** @param array<string, mixed> $data */
+    private static function canReusePassword(array $data, ?SnmpOlt $olt): bool
+    {
+        $settings = static::resolved($olt, preview: true);
+        $settingsUrl = trim($settings['url']);
+        $settingsUsername = trim($settings['username']);
+        $url = is_string($data['acs_url'] ?? null) ? trim($data['acs_url']) : '';
+        $username = is_string($data['acs_username'] ?? null) ? $data['acs_username'] : '';
+
+        return $settingsUrl !== '' && $settingsUsername !== '' && $settings['password'] !== ''
+            && $url === $settingsUrl
+            && $username === $settingsUsername;
     }
 
     /**
@@ -116,9 +176,9 @@ class AcsSetting extends Model
      * registrasi, keluaran CLI yang menggemakan perintah, pesan galat). Skrip yang
      * dieksekusi/disimpan tetap utuh — penyamaran hanya di titik keluar.
      *
-     * Menempel pada sintaks perintah (`validate basic username X password Y`), bukan nilai
-     * sandi saat ini, supaya sandi lama di riwayat ikut tersamar. `[ \t]+` (bukan `\s+`) dan
-     * `(?!tag\b)` menjaga sandi KOSONG tak menelan token berikutnya (C600: `password  tag pri`).
+     * Menempel pada baris ACS/PPPoE, bukan nilai sandi saat ini, supaya sandi lama di riwayat
+     * ikut tersamar walau username kosong/berjarak. Spasi ganda sebelum `tag` dipertahankan
+     * untuk sandi kosong C600; pembacaan tidak boleh menyeberangi baris CLI.
      */
     public static function maskScript(?string $text): ?string
     {
@@ -126,9 +186,15 @@ class AcsSetting extends Model
             return $text;
         }
 
-        return preg_replace(
-            '/(\bvalidate[ \t]+basic[ \t]+username[ \t]+\S+[ \t]+password[ \t]+)(?!tag\b)\S+/i',
-            '$1********',
+        return preg_replace_callback(
+            '/\b(?:validate[ \t]+basic[ \t]+username|wan-ip[ \t]+\d+[ \t]+mode[ \t]+pppoe)\b[^\r\n]*/i',
+            static fn (array $line): string => preg_replace_callback(
+                '/(\bpassword)([ \t]++)(\S+)/i',
+                static fn (array $token): string => strlen($token[2]) > 1 && $token[3] === 'tag'
+                    ? $token[0]
+                    : $token[1].$token[2].'********',
+                $line[0],
+            ) ?? $line[0],
             $text,
         ) ?? $text;
     }
@@ -146,7 +212,7 @@ class AcsSetting extends Model
      *
      * @return array{url:string, username:string, password:string}
      */
-    public static function resolved(?SnmpOlt $olt = null): array
+    public static function resolved(?SnmpOlt $olt = null, bool $preview = false): array
     {
         $empty = ['url' => '', 'username' => '', 'password' => ''];
 
@@ -175,9 +241,11 @@ class AcsSetting extends Model
             'username' => filled($setting->username)
                 ? (string) $setting->username
                 : (string) config('services.acs.username', ''),
-            'password' => filled($setting->password)
-                ? (string) $setting->password
-                : (string) config('services.acs.password', ''),
+            'password' => $preview
+                ? (filled($setting->getRawOriginal('password')) || filled(config('services.acs.password')) ? '********' : '')
+                : (filled($setting->password)
+                    ? (string) $setting->password
+                    : (string) config('services.acs.password', '')),
         ];
     }
 }

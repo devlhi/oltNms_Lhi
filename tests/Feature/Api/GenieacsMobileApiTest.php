@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api;
 
+use App\Models\AuditLog;
 use App\Models\GenieacsCredential;
 use App\Models\GenieacsDeviceMap;
 use App\Models\SnmpOlt;
@@ -64,7 +65,7 @@ class GenieacsMobileApiTest extends TestCase
         $olt = $this->makeOlt();
         $this->linkDevice($olt);
 
-        Sanctum::actingAs(User::factory()->admin()->create());
+        Sanctum::actingAs(User::factory()->admin()->create(), ['*']);
 
         $this->getJson("/api/v1/olts/{$olt->id}/onus/1/1/1")
             ->assertOk()
@@ -76,7 +77,7 @@ class GenieacsMobileApiTest extends TestCase
     {
         $olt = $this->makeOlt();
 
-        Sanctum::actingAs(User::factory()->admin()->create());
+        Sanctum::actingAs(User::factory()->admin()->create(), ['*']);
 
         $this->getJson("/api/v1/olts/{$olt->id}/onus/1/1/1")
             ->assertOk()
@@ -103,7 +104,7 @@ class GenieacsMobileApiTest extends TestCase
             ]]],
         ]], 200)]);
 
-        Sanctum::actingAs(User::factory()->admin()->create());
+        Sanctum::actingAs(User::factory()->admin()->create(), ['*']);
 
         $this->getJson("/api/v1/olts/{$olt->id}/onus/1/1/1/acs-clients")
             ->assertOk()
@@ -118,7 +119,7 @@ class GenieacsMobileApiTest extends TestCase
         $this->linkDevice($olt);
 
         // `demo` satu-satunya peran sah di luar daftar tulis.
-        Sanctum::actingAs(User::factory()->create(['role' => 'demo']));
+        Sanctum::actingAs(User::factory()->create(['role' => 'demo']), ['*']);
 
         $response = $this->postJson("/api/v1/olts/{$olt->id}/onus/1/1/1/acs-wifi", [
             'ssid' => 'NAKAL',
@@ -149,7 +150,7 @@ class GenieacsMobileApiTest extends TestCase
             ]], 200),
         ]);
 
-        Sanctum::actingAs(User::factory()->admin()->create());
+        Sanctum::actingAs(User::factory()->admin()->create(), ['*']);
 
         $this->postJson("/api/v1/olts/{$olt->id}/onus/1/1/1/acs-wifi", [
             'ssid' => 'KUSUMANET-HP',
@@ -160,7 +161,7 @@ class GenieacsMobileApiTest extends TestCase
         Http::assertSent(fn ($request) => str_contains($request->url(), '/tasks')
             && str_contains(json_encode($request->data()), 'KUSUMANET-HP'));
 
-        $audit = \App\Models\AuditLog::query()->latest('id')->first();
+        $audit = AuditLog::query()->latest('id')->first();
         $this->assertSame('genieacs.wifi.updated', $audit->event);
         $this->assertSame('mobile', $audit->properties['channel'] ?? null);
     }

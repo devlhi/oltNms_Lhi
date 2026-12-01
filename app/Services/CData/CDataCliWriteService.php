@@ -139,14 +139,19 @@ class CDataCliWriteService
         $output = '';
 
         try {
-            $this->cliCommand($connection, 'config', 5);
-            $this->cliCommand($connection, "interface {$iface} 0/{$slot}", 5);
+            $this->cliEnterOrFail($connection, 'config', 5);
+            $this->cliEnterOrFail($connection, "interface {$iface} 0/{$slot}", 5);
             foreach ($commands as $command) {
                 fwrite($connection, $command."\r\n");
                 $output .= $this->cliReadUntil($connection, '/#\s*$/', 15, false, $confirm);
+                // Stop at the first rejection; later lines must not run in an unexpected state.
+                if ($this->cliDetectError($output) !== null) {
+                    break;
+                }
             }
             $this->cliCommand($connection, 'end', 4);
         } finally {
+            $this->cliIacFilter = null;
             fclose($connection);
         }
 
@@ -156,9 +161,22 @@ class CDataCliWriteService
         return ['ok' => $error === null, 'output' => $output, 'error' => $error];
     }
 
+    /**
+     * Masuk mode/submode; tolak bila OLT menolak supaya perintah ONT tak jalan di mode salah.
+     *
+     * @param  resource  $connection
+     */
+    private function cliEnterOrFail($connection, string $command, float $max): void
+    {
+        $out = $this->cliCommand($connection, $command, $max);
+        if (($error = $this->cliDetectError($out)) !== null) {
+            throw new RuntimeException(__('cdata.cli_rejected', ['command' => $command, 'error' => $error]));
+        }
+    }
+
     private function sanitizeDescription(?string $text): string
     {
-        $text = preg_replace('/[\x00-\x1F\x7F]/', '', (string) $text) ?? '';
+        $text = preg_replace('/[\x00-\x1F\x7F"]/', '', (string) $text) ?? '';
         $text = trim(preg_replace('/\s+/', ' ', $text) ?? '');
 
         return mb_substr($text, 0, 128);

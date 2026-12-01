@@ -40,7 +40,9 @@ use App\Services\ZteProvisioningScriptBuilder;
 use App\Services\ZteRemoteOnuService;
 use App\Services\ZteTr069BulkService;
 use App\Support\AuditLogger;
+use App\Support\CliCredentials;
 use App\Support\CliOutputSanitizer;
+use App\Support\OltTargetGuard;
 use App\Support\SmartOltSupport;
 use App\Support\ZteEpon;
 use Illuminate\Http\JsonResponse;
@@ -454,7 +456,7 @@ class SmartOltController extends Controller
             'initial_search' => (string) $request->query('q', ''),
             'focus_onu_id' => $request->query('focus') !== null ? (int) $request->query('focus') : null,
             // Target ACS untuk modal TR069 massal (tanpa password).
-            'acs' => collect(AcsSetting::resolved($olt))->only(['url', 'username'])->all(),
+            'acs' => collect(AcsSetting::resolved($olt, preview: true))->only(['url', 'username'])->all(),
             'pinned_onu_ids' => OnuMapPin::query()
                 ->where('snmp_olt_id', $olt->id)
                 ->where('slot', $slot)
@@ -490,7 +492,7 @@ class SmartOltController extends Controller
         // `?pre=1` = Pre-Register ONU: SN diketik manual, ONU belum tersambung (lihat OnuPreregisterService).
         $preregister = $request->boolean('pre') && $this->hasCapability($olt, 'supports_onu_preregister');
         // ACS efektif = baris Settings bila terisi, fallback config/env (AcsSetting::resolved).
-        $acs = AcsSetting::resolved($olt);
+        $acs = AcsSetting::resolved($olt, preview: true);
 
         // Identitas ONU — bagian bersama semua bentuk form.
         $identity = [
@@ -1198,7 +1200,9 @@ class SmartOltController extends Controller
         $target = $request->input('config', []);
         $target = is_array($target) ? $target : [];
         // Pratinjau disamarkan, jadi sandi ACS yang belum diketahui cukup ditandai.
-        $target = $this->fillReconfigureAcsPassword($baseline, $target, $olt) ?? [...$target, 'acs_password' => '********'];
+        $target['acs_password'] = (bool) ($target['tr069'] ?? false) ? '********' : '';
+        $baseline = $this->maskWanPasswords($baseline);
+        $target = $this->maskWanPasswords($target);
 
         $delta = $builder->build(
             $baseline,
@@ -1223,7 +1227,20 @@ class SmartOltController extends Controller
         $iface = SmartOltSupport::onuInterfaceId($slot, $port, $onuId, SmartOltSupport::isC600($olt));
         $back = redirect()->route('smartolt.onu.configure', [$olt, $slot, $port, $onuId]);
 
-        $target = $this->fillReconfigureAcsPassword($baseline, $target, $olt, fn () => $service->fetch($olt, $slot, $port, $onuId)['config'] ?? null);
+        $liveLoaded = false;
+        $liveConfig = null;
+        $fetchLive = function () use (&$liveLoaded, &$liveConfig, $service, $olt, $slot, $port, $onuId): ?array {
+            if (! $liveLoaded) {
+                $live = $service->fetch($olt, $slot, $port, $onuId);
+                $liveConfig = $live['ok'] ? $live['config'] : null;
+                $liveLoaded = true;
+            }
+
+            return $liveConfig;
+        };
+
+        [$baseline, $target] = $this->restoreWanPasswords($baseline, $target, $fetchLive);
+        $target = $this->fillReconfigureAcsPassword($baseline, $target, $olt, $fetchLive);
 
         if ($target === null) {
             return $back->with('error', __('flash.acs_password_required'));
@@ -1276,7 +1293,20 @@ class SmartOltController extends Controller
         $baseline = is_array($baseline) ? $baseline : [];
         $iface = SmartOltSupport::onuInterfaceId($slot, $port, $onuId, SmartOltSupport::isC600($olt));
 
-        $target = $this->fillReconfigureAcsPassword($baseline, $target, $olt, fn () => $service->fetch($olt, $slot, $port, $onuId)['config'] ?? null);
+        $liveLoaded = false;
+        $liveConfig = null;
+        $fetchLive = function () use (&$liveLoaded, &$liveConfig, $service, $olt, $slot, $port, $onuId): ?array {
+            if (! $liveLoaded) {
+                $live = $service->fetch($olt, $slot, $port, $onuId);
+                $liveConfig = $live['ok'] ? $live['config'] : null;
+                $liveLoaded = true;
+            }
+
+            return $liveConfig;
+        };
+
+        [$baseline, $target] = $this->restoreWanPasswords($baseline, $target, $fetchLive);
+        $target = $this->fillReconfigureAcsPassword($baseline, $target, $olt, $fetchLive);
 
         if ($target === null) {
             return response()->json(['ok' => false, 'error' => 'acs_password_required', 'message' => __('flash.acs_password_required')], 422);
@@ -1463,6 +1493,7 @@ class SmartOltController extends Controller
             $config = $payload['config'];
             $config['acs_password_set'] = filled($config['acs_password'] ?? null);
             $config['acs_password'] = null;
+            $config = $this->maskWanPasswords($config);
             $config['profile_lines'] = array_map(
                 fn ($line) => (string) AcsSetting::maskScript((string) $line),
                 (array) ($config['profile_lines'] ?? []),
@@ -1475,6 +1506,81 @@ class SmartOltController extends Controller
         }
 
         return $payload;
+    }
+
+    /** @param array<string, mixed> $config */
+    private function maskWanPasswords(array $config): array
+    {
+        foreach (($config['wan_ips'] ?? []) as $key => $row) {
+            if (is_array($row) && filled($row['pppoe_password'] ?? null)) {
+                $config['wan_ips'][$key]['pppoe_password'] = '********';
+            }
+        }
+
+        return $config;
+    }
+
+    /**
+     * Pulihkan sandi PPPoE tersamar dari konfigurasi live, bukan dari baseline kiriman klien.
+     *
+     * @param  array<string, mixed>  $baseline
+     * @param  array<string, mixed>  $target
+     * @param  callable(): array<string, mixed>|null  $current
+     * @return array{0: array<string, mixed>, 1: array<string, mixed>}
+     */
+    private function restoreWanPasswords(array $baseline, array $target, callable $current): array
+    {
+        $isMasked = static fn ($value): bool => is_string($value) && preg_match('/^\*+\z/', trim($value)) === 1;
+        $reuse = [];
+        foreach (($target['wan_ips'] ?? []) as $key => $row) {
+            if (! is_array($row) || ! $isMasked($row['pppoe_password'] ?? null)) {
+                continue;
+            }
+            if (strtolower(trim((string) ($row['mode'] ?? ''))) !== 'pppoe') {
+                $target['wan_ips'][$key]['pppoe_password'] = null;
+
+                continue;
+            }
+            if ($row['pppoe_password'] !== '********') {
+                throw ValidationException::withMessages(['config.wan_ips' => __('flash.pppoe_password_required')]);
+            }
+            $reuse[$key] = $row;
+        }
+
+        // Baseline is only a comparison, never authority for a secret. A masked
+        // baseline must not block explicit replacement or deletion of that WAN.
+        if ($reuse === []) {
+            return [$baseline, $target];
+        }
+
+        $live = $current();
+        $liveRows = is_array($live) ? (array) ($live['wan_ips'] ?? []) : [];
+        foreach ($reuse as $key => $row) {
+            $matches = array_values(array_filter($liveRows, static fn ($candidate): bool => is_array($candidate)
+                && (string) ($candidate['id'] ?? '') === (string) ($row['id'] ?? '')));
+            $match = count($matches) === 1 ? $matches[0] : [];
+            $password = $match['pppoe_password'] ?? null;
+            $username = (string) ($row['pppoe_username'] ?? '');
+
+            if (strtolower(trim((string) ($match['mode'] ?? ''))) !== 'pppoe'
+                || $username === '' || $username !== ($match['pppoe_username'] ?? null)
+                || ! is_string($password) || trim($password) === '' || $isMasked($password)
+                || preg_match('/[\s\x00-\x1F\x7F]/', $password)) {
+                throw ValidationException::withMessages(['config.wan_ips' => __('flash.pppoe_password_required')]);
+            }
+
+            $target['wan_ips'][$key]['pppoe_password'] = $password;
+            foreach (($baseline['wan_ips'] ?? []) as $baseKey => $baseRow) {
+                if (is_array($baseRow) && $isMasked($baseRow['pppoe_password'] ?? null)
+                    && (string) ($baseRow['id'] ?? '') === (string) ($row['id'] ?? '')
+                    && strtolower(trim((string) ($baseRow['mode'] ?? ''))) === 'pppoe'
+                    && ($baseRow['pppoe_username'] ?? null) === $username) {
+                    $baseline['wan_ips'][$baseKey]['pppoe_password'] = $password;
+                }
+            }
+        }
+
+        return [$baseline, $target];
     }
 
     /**
@@ -1492,25 +1598,45 @@ class SmartOltController extends Controller
      */
     private function fillReconfigureAcsPassword(array $baseline, array $target, SnmpOlt $olt, ?callable $current = null): ?array
     {
+        $rawPassword = $target['acs_password'] ?? null;
+        $isMasked = is_string($rawPassword) && preg_match('/^\*+\z/', trim($rawPassword)) === 1;
+        $isSentinel = is_string($rawPassword) && trim($rawPassword) === AcsSetting::PASSWORD_REUSE;
+
+        if ($isSentinel || $isMasked) {
+            return null;
+        }
+
         $url = trim((string) ($target['acs_url'] ?? ''));
-        $writesAcs = (bool) ($target['tr069'] ?? false) && (
+        $username = trim((string) ($target['acs_username'] ?? ''));
+        $tr069On = (bool) ($target['tr069'] ?? false);
+        $hasExplicitPassword = filled($rawPassword);
+        $writesAcs = $tr069On && (
             ! (bool) ($baseline['tr069'] ?? false)
             || trim((string) ($baseline['acs_url'] ?? '')) !== $url
+            || trim((string) ($baseline['acs_username'] ?? '')) !== $username
+            || $hasExplicitPassword
         );
 
-        if (! $writesAcs || filled($target['acs_password'] ?? null)) {
+        if (! $writesAcs || $hasExplicitPassword) {
             return $target;
         }
 
         $settings = AcsSetting::resolved($olt);
 
-        if ($url !== '' && $url === $settings['url'] && $settings['password'] !== '') {
+        if ($url !== '' && $username !== ''
+            && $url === trim($settings['url'])
+            && $username === trim($settings['username'])
+            && $settings['password'] !== '') {
             return [...$target, 'acs_password' => $settings['password']];
         }
 
         $live = $current !== null ? $current() : null;
 
-        if (is_array($live) && $url !== '' && $url === trim((string) ($live['acs_url'] ?? '')) && filled($live['acs_password'] ?? null)) {
+        if (is_array($live) && $url !== '' && $username !== ''
+            && $url === trim((string) ($live['acs_url'] ?? ''))
+            && $username === trim((string) ($live['acs_username'] ?? ''))
+            && filled($live['acs_password'] ?? null)
+            && preg_match('/^\*+\z/', trim((string) $live['acs_password'])) !== 1) {
             return [...$target, 'acs_password' => (string) $live['acs_password']];
         }
 
@@ -1955,19 +2081,21 @@ class SmartOltController extends Controller
      */
     public function registerOnuPreview(Request $request, SnmpOlt $olt, ZteProvisioningScriptBuilder $builder, OnuRegistrationService $registration): JsonResponse
     {
-        AcsSetting::fillRequestPassword($request, olt: $olt);
-
         // C600 = builder Model B lewat OnuRegistrationService. Preview toleran form parsial:
         // builder C600 melempar bila field wajib kosong → tampilkan pesan alih-alih 500.
         if (SmartOltSupport::isC600($olt)) {
             try {
-                return response()->json(['script' => AcsSetting::maskScript($registration->buildScript($olt, $request->all()))]);
+                return response()->json(['script' => AcsSetting::maskScript($registration->buildScript($olt, $request->all(), preview: true))]);
             } catch (\Throwable) {
                 return response()->json(['script' => __('zte.preview_fill_required')]);
             }
         }
 
-        $data = $this->hydrateProvisioningProfiles($olt, $this->previewProvisioningInput($request));
+        $data = AcsSetting::fillPassword(
+            $this->hydrateProvisioningProfiles($olt, $this->previewProvisioningInput($request)),
+            olt: $olt,
+            preview: true,
+        );
         if (ZteEpon::isEponPort($olt, (int) ($data['slot'] ?? 0), (int) ($data['port'] ?? 0))) {
             return response()->json(['script' => __('zte.epon_use_epon_form')]);
         }
@@ -2004,6 +2132,7 @@ class SmartOltController extends Controller
         }
 
         $data = $this->hydrateProvisioningProfiles($olt, $this->validatedProvisioning($request, $olt));
+        $data = AcsSetting::fillPassword($data, olt: $olt);
         $this->rejectEponPortForGpon($olt, (int) $data['slot'], (int) $data['port']);
         if ($preregister) {
             $prereg->assertCanPreregister($olt, (string) $data['serial_number'], (int) $data['slot'], (int) $data['port'], (int) $data['onu_id']);
@@ -2146,7 +2275,7 @@ class SmartOltController extends Controller
         // (di C600 form Lanjutan memang tak dirender; registrasi C600 lewat jalur Model B).
         $this->assertCapability($olt, 'supports_onu_config_write');
 
-        [$header, $config] = $this->validatedAdvancedProvisioning($request, $olt);
+        [$header, $config] = $this->validatedAdvancedProvisioning($request, $olt, preview: true);
         if (ZteEpon::isEponPort($olt, (int) $header['slot'], (int) $header['port'])) {
             return response()->json(['script' => __('zte.epon_use_epon_form')]);
         }
@@ -2332,7 +2461,7 @@ class SmartOltController extends Controller
                 // Skrip & gema CLI memuat sandi ACS; baris DB tetap utuh untuk eksekusi ulang.
                 'cli_script' => AcsSetting::maskScript($registration->cli_script),
                 'execution_output' => AcsSetting::maskScript($registration->execution_output),
-                'execution_error' => $registration->execution_error,
+                'execution_error' => AcsSetting::maskScript($registration->execution_error),
                 'created_at' => $registration->created_at?->toIso8601String(),
                 'executed_at' => $registration->executed_at?->toIso8601String(),
             ]);
@@ -2435,13 +2564,15 @@ class SmartOltController extends Controller
             'snmp_version' => ['required', Rule::in(['v1', 'v2c', 'v3'])],
             'cli_transport' => ['nullable', Rule::in(['telnet', 'ssh'])],
             'cli_port' => ['nullable', 'integer', 'between:1,65535'],
-            'cli_username' => ['nullable', 'string', 'max:100'],
-            'cli_password' => ['nullable', 'string', 'max:255'],
+            'cli_username' => ['nullable', 'string', 'max:100', CliCredentials::validationRule()],
+            'cli_password' => ['nullable', 'string', 'max:255', CliCredentials::validationRule()],
             'polling_enabled' => ['boolean'],
             'poll_interval_minutes' => ['nullable', 'integer', 'between:1,1440'],
             'rx_poll_interval_minutes' => ['nullable', 'integer', 'between:1,1440'],
         ], [
             'ip.unique' => __('olt.ip_port_taken'),
+            'cli_username.not_regex' => __('olt.cli_credentials_invalid'),
+            'cli_password.not_regex' => __('olt.cli_credentials_invalid'),
         ]);
     }
 
@@ -2475,8 +2606,8 @@ class SmartOltController extends Controller
             'static_netmask' => ['nullable', 'required_if:wan_mode,static', 'integer', 'between:1,32'],
             'tr069_enabled' => ['boolean'],
             'acs_url' => ['nullable', 'required_if:tr069_enabled,true,1', 'url', 'max:255'],
-            'acs_username' => ['nullable', 'required_if:tr069_enabled,true,1', 'string', 'max:120'],
-            'acs_password' => ['nullable', 'required_if:tr069_enabled,true,1', 'string', 'max:120'],
+            'acs_username' => ['nullable', 'required_if:tr069_enabled,true,1', 'string', 'max:120', 'regex:/^\S+\z/'],
+            'acs_password' => ['nullable', 'required_if:tr069_enabled,true,1', 'string', 'max:120', 'regex:/^\S+\z/'],
             'remote_ont_enabled' => ['boolean'],
             'remote_ont_id' => ['nullable', 'required_if:remote_ont_enabled,true,1', 'integer', 'between:1,4095'],
             'remote_ont_mode' => ['nullable', 'required_if:remote_ont_enabled,true,1', Rule::in(['forward', 'discard'])],
@@ -2565,8 +2696,8 @@ class SmartOltController extends Controller
             'config.wan_ips.*.traceroute_response' => ['boolean'],
             'config.tr069' => ['boolean'],
             'config.acs_url' => ['nullable', 'url', 'max:255'],
-            'config.acs_username' => ['nullable', 'string', 'max:120'],
-            'config.acs_password' => ['nullable', 'string', 'max:120'],
+            'config.acs_username' => ['nullable', 'string', 'max:120', 'regex:/^\S+\z/'],
+            'config.acs_password' => ['nullable', 'string', 'max:120', 'regex:/^\S+\z/'],
             'config.remote_ont' => ['boolean'],
             'config.remote_ont_id' => ['nullable', 'integer', 'between:1,4095'],
             'config.remote_ont_mode' => ['nullable', Rule::in(['forward', 'discard'])],
@@ -2580,11 +2711,13 @@ class SmartOltController extends Controller
      *
      * @return array{0: array<string, mixed>, 1: array<string, mixed>} [header, config]
      */
-    private function validatedAdvancedProvisioning(Request $request, SnmpOlt $olt): array
+    private function validatedAdvancedProvisioning(Request $request, SnmpOlt $olt, bool $preview = false): array
     {
-        AcsSetting::fillRequestPassword($request, 'config.acs_password', $olt);
+        if (! $preview) {
+            AcsSetting::fillRequestPassword($request, 'config.acs_password', $olt);
+        }
 
-        $validated = $request->validate([
+        $rules = [
             'serial_number' => ['required', 'string', 'max:64'],
             'slot' => ['required', 'integer', 'between:1,255'],
             'port' => ['required', 'integer', 'between:1,255'],
@@ -2595,7 +2728,16 @@ class SmartOltController extends Controller
             ...$this->reconfigureConfigRules(),
             // Hanya registrasi — Configure ONU tak menulis description terpisah.
             'config.description' => self::ONU_DESCRIPTION_RULES,
-        ]);
+        ];
+
+        if (! $preview) {
+            $rules['config.acs_url'] = ['nullable', 'required_if:config.tr069,true,1', 'url', 'max:255'];
+            $rules['config.acs_username'] = ['nullable', 'required_if:config.tr069,true,1', 'string', 'max:120', 'regex:/^\S+\z/'];
+            $rules['config.acs_password'] = ['nullable', 'required_if:config.tr069,true,1', 'string', 'max:120', 'regex:/^\S+\z/'];
+        }
+
+        $validated = $request->validate($rules);
+        $validated = AcsSetting::fillPassword($validated, 'config.acs_password', $olt, $preview);
 
         return [
             [
@@ -2736,6 +2878,11 @@ class SmartOltController extends Controller
             'connection_locked' => ! (bool) auth()->user()?->canEditOltConnection($olt),
             // Tombol Telnet hanya untuk yang lolos gerbang server (TelnetSessionController).
             'can_telnet' => (bool) auth()->user()?->canAccessOltSecrets($olt),
+            'telnet_ready' => $olt->cli_transport === 'telnet'
+                && filled($olt->cli_username)
+                && filled($olt->cli_password)
+                && CliCredentials::isSafe($olt)
+                && OltTargetGuard::allows($olt),
             'polling_enabled' => (bool) $olt->polling_enabled,
             // Efektif per-penerima: partner lihat saklar webhook-nya sendiri (pivot),
             // admin/operator lihat saklar OLT.

@@ -171,31 +171,58 @@ Body yang tak lolos validasi (mis. `email` kosong atau bukan format email) juga 
 validasi Laravel biasa. Throttle login (10/menit) dijawab `429` bawaan Laravel. Teks `message`
 mengikuti bahasa bawaan server (`APP_LOCALE`, lihat §2).
 
-### 1.2. Token untuk integrasi server-ke-server (tanpa login)
+### 1.2. Token & API Key ter-scope untuk integrasi server-ke-server (termasuk GoRadius)
 
 **Cara termudah — lewat UI:** masuk sebagai admin → **Pengaturan → tab "API & Token"**
-→ isi nama token → **Buat Token**. Token tampil **sekali**; salin dan simpan. Di tab
-itu juga bisa melihat & **mencabut** token kapan saja.
+→ isi nama token → pilih **Preset** (`GoRadius OLT`, `Read-Only`, `Full`, atau `Kustom`) →
+pilih cakupan **OLT tertentu** atau **Semua OLT** → (opsional) isi masa berlaku (hari) →
+**Buat Token**. Token tampil **sekali**; salin dan simpan. Di tab itu juga bisa melihat daftar
+izin, cakupan OLT, tanggal kedaluwarsa, terakhir dipakai, dan **mencabut** token kapan saja.
 
 **Atau lewat command** (untuk backend tanpa UI / otomasi):
 
 ```bash
-php artisan api:token admin@example.com --name="Billing App"
+# Preset GoRadius untuk OLT ID 1 saja, berlaku 365 hari
+php artisan api:token admin@example.com --name="GoRadius OLT-1" --preset=goradius --olts=1 --expires-days=365
+
+# Preset Read-Only untuk semua OLT yang boleh dilihat user
+php artisan api:token admin@example.com --name="Monitoring" --preset=read_only --all-olts
+
+# Izin kustom untuk rename & VLAN ONT saja pada OLT 1 dan 2
+php artisan api:token admin@example.com --name="GoRadius Custom" --permissions=olt:read,onu:rename,onu:vlan --olts=1,2
+
+# Token penuh lama (wildcard '*', semua OLT) — eksplisit
+php artisan api:token admin@example.com --name="Full Admin Integration" --full --all-olts
 ```
 
-Output mencetak token sekali. Pakai sebagai `Authorization: Bearer <token>`.
+**Header autentikasi (keduanya setara):**
+- `Authorization: Bearer <token>`
+- `X-API-Key: <token>`
 
-Token bertindak **atas nama user pemiliknya** — role user itu (admin/operator/partner/demo)
-yang menentukan endpoint mana yang boleh dipanggil (§3).
+> Jangan mengirim `Authorization: Bearer` dan `X-API-Key` dengan nilai berbeda dalam satu
+> request (ditolak `400`), dan jangan menaruh token di query string (`?api_key=`/`?token=` ditolak `400`).
 
-Semua token — dari login aplikasi (§1.1), tab **API & Token**, maupun `php artisan api:token` —
-punya akses penuh (ability `*`, baca + tulis); yang membatasinya hanya role pemiliknya. Token dari
-tab **API & Token** milik admin yang membuatnya; untuk token atas nama user lain (mis. akun
-`operator` khusus integrasi) pakai `api:token` dengan email user itu.
+**Izin (abilities) yang tersedia:**
+| Ability | Cakupan |
+|---|---|
+| `olt:read` | Baca OLT (`GET /olts`, `GET /olts/{olt}`), daftar/detail ONU, daftar VLAN OLT, baca VLAN ONT, unconfigured, opsi registrasi, serta refresh live port/unconfigured. |
+| `onu:rename` | Ubah nama/deskripsi ONT (`POST /olts/{olt}/onus/{slot}/{port}/{onuId}/name`). |
+| `onu:vlan` | Ubah VLAN pelanggan/ONT (`POST /olts/{olt}/onus/{slot}/{port}/{onuId}/vlan`) dan registrasi ONU baru (`POST /olts/{olt}/register*`). |
+| `onu:control` | Reboot (`POST .../reboot`) dan aktif/nonaktif status ONU (`POST .../state`). |
+| `onu:delete` | Hapus/deregister ONU (`DELETE /olts/{olt}/onus/{slot}/{port}/{onuId}`). **Destruktif**, tidak masuk preset `goradius`. |
+| `olt:vlan` | Buat VLAN OLT (`POST /olts/{olt}/vlans`) dan tag VLAN ke port/uplink (`POST /olts/{olt}/ports/{kind}/{slot}/{port}/vlan`). Tetap mensyaratkan izin `canWriteOltUplinkConfig` / `canAccessOltSecrets`. |
+| `olt:config:save` | Simpan running-config OLT ke NVRAM (`POST /olts/{olt}/config/save`). |
+| `olt:telnet` | Terbitkan tiket WebSocket Telnet sekali pakai (`POST /olts/{olt}/telnet/token`). Tetap mensyaratkan `canAccessOltSecrets`; tidak pernah mengembalikan kredensial OLT. |
 
-Umur token mengikuti batas global `SANCTUM_EXPIRATION` (§5) yang berlaku untuk **semua** token.
-`.env.example` mengisinya `43200` menit (30 hari), jadi token integrasi pun perlu diperbarui
-berkala — atau kosongkan nilai itu bila token harus berlaku sampai dicabut.
+**Cakupan OLT (`olt-scope:restricted` + `olt:<id>` vs `olt-scope:all`):**
+- Token terbatas wajib memilih daftar OLT spesifik atau mencentang "Semua OLT".
+- Cakupan token **selalu diiriskan (AND)** dengan `PartnerOltScope` milik user pemilik token —
+  token tidak pernah memperluas akses user.
+- Rute di luar izin token ditolak `403`; OLT di luar cakupan token ditolak `404`.
+- Token penuh lama (`['*']`, mis. login aplikasi Android) tetap kompatibel penuh.
+
+Umur token mengikuti `expires_at` per token (jika diisi saat pembuatan) **dan** batas global
+`SANCTUM_EXPIRATION` (§5) bila disetel.
 
 ### 1.3. Identitas token saat ini
 
@@ -225,11 +252,11 @@ dibuang harian (`sanctum:prune-expired`), token push-nya ikut terhapus.
 - **Error** memakai format Laravel standar: `{"message": "...", "errors": {...}}` (errors hanya
   untuk validasi). Semua `/api/*` selalu dijawab JSON, walau klien lupa
   `Accept: application/json` (`bootstrap/app.php`).
-- Semua endpoint selain `auth/login` dan `public/status` butuh header `Authorization`.
-- **Rate limit:** limiter `api` = **120 request / menit per user** (per IP bila tanpa token),
+- Semua endpoint selain `auth/login` dan `public/status` butuh `Authorization: Bearer` atau `X-API-Key`.
+- **Rate limit:** limiter `api` = **120 request / menit per token** (fallback per user/IP tanpa token),
   didefinisikan di `AppServiceProvider`. Header respons: `X-RateLimit-Limit`,
-  `X-RateLimit-Remaining`. Lewat batas → `429`. `auth/login` punya limiter sendiri
-  (10/menit).
+  `X-RateLimit-Remaining`. Aksi CLI tulis/live memakai limiter tambahan **30/menit per OLT+user**.
+  Lewat batas → `429`. `auth/login` punya limiter sendiri (10/menit).
 - **Scoping partner:** `PartnerOltScope` berlaku di model OLT & ODP — partner hanya melihat
   OLT yang di-assign/miliknya; `{olt}`/`{odp}` di luar itu → `404`.
 - **Scoping demo:** akun ber-role `demo` hanya melihat data demo dan **read-only**:
@@ -248,8 +275,9 @@ dibuang harian (`sanctum:prune-expired`), token push-nya ikut terhapus.
 | Kode  | Arti                                                                 |
 |-------|----------------------------------------------------------------------|
 | `200` | OK                                                                    |
+| `400` | Header API key rusak/duplikat/bertentangan, atau kredensial dikirim dalam query URL |
 | `401` | Token tidak ada / tidak valid / kedaluwarsa (`{"message":"Unauthenticated."}`) |
-| `403` | Role tidak berhak / akun demo menulis                               |
+| `403` | Role atau ability token tidak berhak / akun demo menulis                               |
 | `404` | Resource tidak ditemukan (termasuk OLT/ODP di luar scope partner)    |
 | `422` | Validasi gagal (cek `errors`), aksi tak didukung driver, atau aksi ke OLT/ACS gagal |
 | `429` | Terlalu banyak request (rate limit)                                  |
@@ -277,11 +305,13 @@ Semua path relatif terhadap `/api/v1`. Nama rute (`api.*`) dipakai test & `route
 | POST   | `/auth/logout` | `api.auth.logout` | Cabut token (§1.4) |
 | GET    | `/summary` | `api.summary` | Ringkasan dashboard (§3.1) |
 | GET    | `/search?q=` | `api.search` | Pencarian global OLT + ONU (§3.11) |
-| GET    | `/olts` | `api.olts.index` | Daftar OLT + status (§3.2) |
+| GET    | `/olts` | `api.olts.index` | Daftar OLT + status, mendukung filter `?ip=` (§3.2, §4.4) |
 | GET    | `/olts/{olt}` | `api.olts.show` | Detail 1 OLT + `capabilities` (§3.3) |
 | GET    | `/onus` | `api.onus.index` | Daftar ONU lintas-OLT, filter + paginasi (§3.4) |
 | GET    | `/olts/{olt}/ports/{slot}/{port}/onus` | `api.olts.port-onus` | Daftar ONU 1 PON port (§3.12) |
 | GET    | `/olts/{olt}/onus/{slot}/{port}/{onuId}` | `api.olts.onu.show` | Detail 1 ONU (§3.5) |
+| GET    | `/olts/{olt}/onus/{slot}/{port}/{onuId}/vlan` | `api.olts.onu.vlan.show` | Baca VLAN layanan/native ETH ONT live (`olt:read`) (§4.4) |
+| GET    | `/olts/{olt}/vlans` | `api.olts.vlans.index` | Daftar VLAN OLT live C-Data V3 (`olt:read`) (§4.4) |
 | GET    | `/olts/{olt}/unconfigured` | `api.olts.unconfigured` | ONU unconfigured dari snapshot (§3.12) |
 | GET    | `/olts/{olt}/register/options` | `api.olts.register.options` | Bahan form registrasi ONU (§3.13) |
 | GET    | `/alarms` | `api.alarms.index` | Daftar alarm + blok `target` (§3.10) |
@@ -304,9 +334,15 @@ Semua path relatif terhadap `/api/v1`. Nama rute (`api.*`) dipakai test & `route
 | POST   | `/olts/{olt}/register` | `api.olts.register` | Registrasi ONU ZTE (`execute` bool) (§3.13) |
 | POST   | `/olts/{olt}/unconfigured/refresh` | `api.olts.unconfigured.refresh` | Discovery unconfigured live, ZTE-only (§3.12) |
 | POST   | `/olts/{olt}/ports/{slot}/{port}/refresh` | `api.olts.port.refresh` | Re-scan ONU 1 port, semua family (§3.14) |
-| POST   | `/olts/{olt}/onus/{slot}/{port}/{onuId}/reboot` | `api.olts.onu.reboot` | Reboot ONU (§3.14) |
-| POST   | `/olts/{olt}/onus/{slot}/{port}/{onuId}/name` | `api.olts.onu.name` | Ubah nama/deskripsi ONU (§3.14) |
-| DELETE | `/olts/{olt}/onus/{slot}/{port}/{onuId}` | `api.olts.onu.delete` | Hapus (deregister) ONU dari OLT (§3.14) |
+| POST   | `/olts/{olt}/onus/{slot}/{port}/{onuId}/reboot` | `api.olts.onu.reboot` | Reboot ONU (`onu:control`) (§3.14) |
+| POST   | `/olts/{olt}/onus/{slot}/{port}/{onuId}/state` | `api.olts.onu.state` | Aktifkan/nonaktifkan ONU (`onu:control`) (§4.4) |
+| POST   | `/olts/{olt}/onus/{slot}/{port}/{onuId}/name` | `api.olts.onu.name` | Ubah nama/deskripsi ONU (`onu:rename`) (§3.14, §4.4) |
+| POST   | `/olts/{olt}/onus/{slot}/{port}/{onuId}/vlan` | `api.olts.onu.vlan.update` | Ubah VLAN layanan/native ETH ONT, mendukung `dry_run` (`onu:vlan`) (§4.4) |
+| DELETE | `/olts/{olt}/onus/{slot}/{port}/{onuId}` | `api.olts.onu.delete` | Hapus (deregister) ONU dari OLT (`onu:delete`) (§3.14) |
+| POST   | `/olts/{olt}/vlans` | `api.olts.vlans.store` | Buat VLAN OLT C-Data V3 + opsional tag port (`olt:vlan` + izin uplink) (§4.4) |
+| POST   | `/olts/{olt}/ports/{kind}/{slot}/{port}/vlan` | `api.olts.port.vlan` | Tag VLAN ke port uplink/EPON C-Data V3 / ZTE tanpa auto-save (`olt:vlan` + izin uplink) (§4.4) |
+| POST   | `/olts/{olt}/config/save` | `api.olts.config.save` | Simpan running-config OLT secara eksplisit (`olt:config:save`) (§4.4) |
+| POST   | `/olts/{olt}/telnet/token` | `api.olts.telnet.token` | Terbitkan tiket WebSocket Telnet sekali pakai (`olt:telnet` + `canAccessOltSecrets`) (§4.4) |
 | POST   | `/odps/{odp}/color` | `api.odps.color` | Warna pin ODP di peta (§3.9) |
 | POST   | `/odps/{odp}/photo` | `api.odps.photo.store` | Unggah/ganti foto ODP (§3.9) |
 | DELETE | `/odps/{odp}/photo` | `api.odps.photo.destroy` | Hapus foto ODP (§3.9) |
@@ -1054,6 +1090,87 @@ $onus = json_decode($client->get('onus', [
 ])->getBody(), true)['data'];
 ```
 
+### 4.4. Go / GoRadius (`net/http` dengan `X-API-Key`)
+
+Endpoint kontrol OLT/ONT yang disiapkan untuk integrasi GoRadius:
+- Cari OLT berdasarkan IP: `GET /api/v1/olts?ip=10.10.0.2` (`olt:read`)
+- Cari ONT berdasarkan serial/nama: `GET /api/v1/onus?olt_id=1&q=HWTC00000001` (`olt:read`)
+- Rename ONT: `POST /api/v1/olts/{olt}/onus/{slot}/{port}/{onuId}/name` (`onu:rename`)
+  - Body: `{"name": "Budi-001"}` (ZTE juga menerima `description` & `if_index`; C-Data maks 128 karakter tanpa tanda kutip ganda)
+- Aktif/Nonaktif ONT: `POST /api/v1/olts/{olt}/onus/{slot}/{port}/{onuId}/state` (`onu:control`)
+  - Body: `{"active": true, "expected_serial": "HWTC00000001"}` (`expected_serial` opsional untuk verifikasi snapshot sebelum eksekusi)
+- Baca VLAN ONT: `GET /api/v1/olts/{olt}/onus/{slot}/{port}/{onuId}/vlan?eth_port=1` (`olt:read`)
+- Ubah VLAN ONT (terpisah dari VLAN uplink): `POST /api/v1/olts/{olt}/onus/{slot}/{port}/{onuId}/vlan` (`onu:vlan`)
+  - C-Data GPON V3 (native VLAN ETH port): `{"vlan_id": 200, "eth_port": 1, "dry_run": true, "expected_serial": "HWTC00000001"}`
+  - ZTE C300/C320 GPON (service/WAN VLAN): `{"vlan_id": 721, "service_port_id": 1, "dry_run": true}`
+  - Catatan: selalu set `dry_run: true` dulu untuk pratinjau; baseline selalu dibaca server-side dari OLT; `applied: true, verified: false` (`status: "applied_but_unverified"`) berarti perintah sudah dikirim tetapi readback belum mengonfirmasi.
+- Baca daftar VLAN OLT (C-Data V3): `GET /api/v1/olts/{olt}/vlans` (`olt:read`)
+- Buat VLAN OLT (C-Data V3, terpisah dari VLAN ONT): `POST /api/v1/olts/{olt}/vlans` (`olt:vlan` + izin uplink)
+  - Body: `{"vlan_id": 500, "description": "PPPoE-500", "ports": ["xge 0/0/1"]}`
+- Tag VLAN ke port uplink/EPON: `POST /api/v1/olts/{olt}/ports/{kind}/{slot}/{port}/vlan` (`olt:vlan` + izin uplink)
+  - C-Data V3: `kind` = `ge` | `xge` | `epon` (mis. `POST /api/v1/olts/1/ports/xge/0/1/vlan`, body `{"vlan_id": 500}`)
+  - ZTE uplink: `kind` = `gei` | `xgei` (mis. `POST /api/v1/olts/2/ports/xgei/3/1/vlan`, body `{"vlan_id": 500}`)
+- Simpan konfigurasi OLT (eksplisit, tidak auto-save pada API VLAN): `POST /api/v1/olts/{olt}/config/save` (`olt:config:save`)
+- Tiket WebSocket Telnet sekali pakai (tanpa kredensial mentah): `POST /api/v1/olts/{olt}/telnet/token` (`olt:telnet` + `canAccessOltSecrets`)
+
+```go
+package nmsclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+type Client struct {
+	BaseURL string // mis. "https://nms.example.com/api/v1"
+	APIKey  string
+	HTTP    *http.Client
+}
+
+func (c *Client) DoJSON(ctx context.Context, method, path string, body any, out any) error {
+	var r bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&r).Encode(body); err != nil {
+			return err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, &r)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-API-Key", c.APIKey)
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	httpClient := c.HTTP
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("nms api %s %s: status %d", method, path, resp.StatusCode)
+	}
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
+}
+
+// Contoh:
+// err := client.DoJSON(ctx, http.MethodPost, "/olts/1/onus/1/1/5/name", map[string]any{"name": "Pelanggan-001"}, &res)
+// err := client.DoJSON(ctx, http.MethodPost, "/olts/1/onus/1/1/5/vlan", map[string]any{"vlan_id": 200, "eth_port": 1, "dry_run": true}, &res)
+// err := client.DoJSON(ctx, http.MethodPost, "/olts/1/config/save", nil, &res)
+```
+
 ---
 
 ## 5. Catatan operasional (untuk admin server)
@@ -1078,7 +1195,6 @@ $onus = json_decode($client->get('onus', [
 
 ## 6. Roadmap (belum tersedia di v1)
 
-- Aksi tulis lanjutan: enable/disable ONU (set state) — kini hanya di web.
 - Webhook event alarm untuk server pihak lain (push FCM ke aplikasi Android sudah ada, §3).
 - Filter rentang waktu & ekspor.
 

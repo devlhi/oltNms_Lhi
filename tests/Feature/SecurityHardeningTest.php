@@ -123,6 +123,9 @@ class SecurityHardeningTest extends TestCase
 
         $this->actingAs($partner)->post(route('smartolt.test', $global))->assertStatus(403);
         $this->actingAs($partner)->postJson(route('smartolt.telnet.token', $global))->assertStatus(403);
+        $this->actingAs($partner)->post(route('smartolt.config-backups.store', $global))->assertStatus(403);
+        $this->actingAs($partner)->post(route('smartolt.config-backups.toggle', $global))->assertStatus(403);
+        $this->assertFalse((bool) $global->fresh()->config_backup_enabled);
 
         $backup = OltConfigBackup::create([
             'snmp_olt_id' => $global->id,
@@ -202,12 +205,31 @@ class SecurityHardeningTest extends TestCase
 
     public function test_acs_password_is_filled_by_server_not_sent_to_client(): void
     {
+        config()->set('services.acs.url', 'http://acs.server.test:7547');
+        config()->set('services.acs.username', 'acs-user');
         config()->set('services.acs.password', 'sandi-acs-server');
 
-        // Form mengirim kosong → server mengisi dari Pengaturan ACS.
-        $this->assertSame('sandi-acs-server', AcsSetting::fillPassword(['acs_password' => ''])['acs_password']);
+        // Form mengirim kosong dengan URL+username Pengaturan dan TR069 aktif → server mengisi dari Pengaturan ACS.
+        $this->assertSame('sandi-acs-server', AcsSetting::fillPassword([
+            'tr069_enabled' => true,
+            'acs_url' => 'http://acs.server.test:7547',
+            'acs_username' => 'acs-user',
+            'acs_password' => '',
+        ])['acs_password']);
         // Operator sengaja mengetik password lain → dipakai apa adanya.
-        $this->assertSame('ketik-sendiri', AcsSetting::fillPassword(['acs_password' => 'ketik-sendiri'])['acs_password']);
+        $this->assertSame('ketik-sendiri', AcsSetting::fillPassword([
+            'tr069_enabled' => true,
+            'acs_url' => 'http://acs.lain.test:7547',
+            'acs_username' => 'lain',
+            'acs_password' => 'ketik-sendiri',
+        ])['acs_password']);
+        // TR069 nonaktif tidak meminjam password server.
+        $this->assertSame('', AcsSetting::fillPassword([
+            'tr069_enabled' => false,
+            'acs_url' => 'http://acs.server.test:7547',
+            'acs_username' => 'acs-user',
+            'acs_password' => AcsSetting::PASSWORD_REUSE,
+        ])['acs_password']);
     }
 
     public function test_telegram_bot_token_is_redacted_from_error_messages(): void

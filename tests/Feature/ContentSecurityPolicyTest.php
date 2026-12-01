@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use Illuminate\Support\Facades\Vite;
+use Illuminate\Support\HtmlString;
 use Tests\TestCase;
 
 class ContentSecurityPolicyTest extends TestCase
@@ -57,5 +59,41 @@ class ContentSecurityPolicyTest extends TestCase
             'upgrade-insecure-requests',
             (string) $response->headers->get('Content-Security-Policy'),
         );
+    }
+
+    public function test_local_built_assets_receive_csp_and_matching_inline_script_nonce(): void
+    {
+        $this->app->detectEnvironment(fn () => 'local');
+
+        $vite = Vite::partialMock();
+        $vite->shouldReceive('isRunningHot')->andReturn(false);
+
+        $response = $this->get('http://localhost/');
+
+        $csp = (string) $response->headers->get('Content-Security-Policy');
+
+        $this->assertNotSame('', $csp);
+        $this->assertStringContainsString("default-src 'self'", $csp);
+        $this->assertMatchesRegularExpression("/script-src 'self' 'nonce-([^']+)'/", $csp);
+
+        preg_match("/script-src 'self' 'nonce-([^']+)'/", $csp, $matches);
+        $nonce = $matches[1] ?? '';
+
+        $this->assertNotSame('', $nonce);
+        $response->assertSee('nonce="'.$nonce.'"', false);
+    }
+
+    public function test_local_vite_hmr_is_intentionally_exempt_from_csp(): void
+    {
+        $this->app->detectEnvironment(fn () => 'local');
+
+        $vite = Vite::partialMock();
+        $vite->shouldReceive('isRunningHot')->andReturn(true);
+        $vite->shouldReceive('__invoke')->andReturn(new HtmlString(''));
+
+        $response = $this->get('http://localhost/');
+
+        $response->assertOk();
+        $response->assertHeaderMissing('Content-Security-Policy');
     }
 }

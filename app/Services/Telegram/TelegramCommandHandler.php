@@ -72,9 +72,6 @@ class TelegramCommandHandler
 
         // Always-public commands (no allow-list needed).
         switch ($command) {
-            case 'start':
-            case 'menu':
-                return $this->mainMenu();
             case 'help':
                 return $this->help();
             case 'id':
@@ -90,6 +87,7 @@ class TelegramCommandHandler
         }
 
         return match ($command) {
+            'start', 'menu' => $this->mainMenu(),
             'status' => $this->statusScreen(),
             'olt', 'olts' => $argument === '' ? $this->oltListScreen() : $this->oltDetailByQuery($argument),
             'alarm', 'alarms' => $this->alarmsScreen(0),

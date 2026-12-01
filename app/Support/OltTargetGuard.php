@@ -37,6 +37,15 @@ final class OltTargetGuard
         '169.254.0.0/16',
         '224.0.0.0/4',
         '240.0.0.0/4',
+        '::/96', // unspecified, loopback, IPv4-compatible
+        'fe80::/10', // link-local
+        'fc00::/7', // unique-local (including metadata endpoints)
+        'ff00::/8', // multicast
+        '64:ff9b::/96', // well-known NAT64
+        '64:ff9b:1::/48', // local-use NAT64
+        '2001::/32', // Teredo
+        '2002::/16', // 6to4
+        '100::/64', // discard-only
     ];
 
     /** @var array<int, string>|null */
@@ -85,16 +94,11 @@ final class OltTargetGuard
             return false;
         }
 
+        if (self::inCidrs($ip, self::blockedCidrs())) {
+            return false;
+        }
+
         $bin = (string) inet_pton($ip);
-
-        if ($bin === str_repeat("\0", 15)."\1" || $bin === str_repeat("\0", 16)) {
-            return false;
-        }
-
-        // fe80::/10 link-local
-        if (ord($bin[0]) === 0xFE && (ord($bin[1]) & 0xC0) === 0x80) {
-            return false;
-        }
 
         // ::ffff:a.b.c.d (IPv4-mapped) dinilai sebagai IPv4-nya.
         if (substr($bin, 0, 12) === str_repeat("\0", 10)."\xFF\xFF") {
@@ -121,7 +125,7 @@ final class OltTargetGuard
     }
 
     /**
-     * Alamat IPv4 mesin ini (best-effort): tujuannya menolak OLT yang menunjuk server NMS
+     * Alamat IPv4/IPv6 mesin ini (best-effort): tujuannya menolak OLT yang menunjuk server NMS
      * sendiri, tempat layanan internal biasanya mendengarkan. Disimpan di cache proses
      * karena alamat mesin tak berubah selama proses hidup.
      *
@@ -140,17 +144,21 @@ final class OltTargetGuard
             $ips[] = $serverAddr;
         }
 
-        $host = gethostname();
-        if (is_string($host) && $host !== '') {
-            foreach (gethostbynamel($host) ?: [] as $ip) {
-                $ips[] = $ip;
+        // Enumerate local interfaces, including IPv6, without a DNS lookup.
+        foreach (@net_get_interfaces() ?: [] as $interface) {
+            foreach ($interface['unicast'] ?? [] as $address) {
+                if (is_string($address['address'] ?? null)) {
+                    $ips[] = $address['address'];
+                }
             }
         }
 
         $cidrs = [];
         foreach ($ips as $ip) {
-            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
-                $cidrs[] = $ip.'/32';
+            // Interface IPv6 addresses may carry a zone identifier (e.g. %eth0).
+            $ip = explode('%', $ip, 2)[0];
+            if (filter_var($ip, FILTER_VALIDATE_IP) !== false) {
+                $cidrs[] = $ip.(str_contains($ip, ':') ? '/128' : '/32');
             }
         }
 
@@ -162,9 +170,9 @@ final class OltTargetGuard
      */
     private static function inCidrs(string $ip, array $cidrs): bool
     {
-        $long = ip2long($ip);
+        $address = @inet_pton($ip);
 
-        if ($long === false) {
+        if ($address === false) {
             return false;
         }
 
@@ -173,18 +181,28 @@ final class OltTargetGuard
                 continue;
             }
 
-            [$net, $bits] = explode('/', $cidr, 2);
+            [$net, $bits] = explode('/', trim($cidr), 2);
+            $network = @inet_pton($net);
 
-            $netLong = ip2long($net);
-            $bits = (int) $bits;
-
-            if ($netLong === false || $bits < 0 || $bits > 32) {
+            if ($network === false || strlen($network) !== strlen($address)
+                || ! ctype_digit($bits) || (int) $bits > strlen($address) * 8) {
                 continue;
             }
 
-            $mask = $bits === 0 ? 0 : (~0 << (32 - $bits)) & 0xFFFFFFFF;
+            $bits = (int) $bits;
+            $bytes = intdiv($bits, 8);
+            $remaining = $bits % 8;
 
-            if (($long & $mask) === ($netLong & $mask)) {
+            if (substr($address, 0, $bytes) !== substr($network, 0, $bytes)) {
+                continue;
+            }
+
+            if ($remaining === 0) {
+                return true;
+            }
+
+            $mask = (0xFF << (8 - $remaining)) & 0xFF;
+            if ((ord($address[$bytes]) & $mask) === (ord($network[$bytes]) & $mask)) {
                 return true;
             }
         }

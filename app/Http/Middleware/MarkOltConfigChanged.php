@@ -21,7 +21,8 @@ class MarkOltConfigChanged
         $response = $next($request);
 
         $olt = $request->route('olt');
-        if ($olt instanceof SnmpOlt && $response->getStatusCode() < 400) {
+        if ($olt instanceof SnmpOlt && $response->getStatusCode() < 400
+            && ! ($request->hasSession() && $request->session()->has('error'))) {
             SnmpOlt::markConfigChanged($olt->id);
         }
 

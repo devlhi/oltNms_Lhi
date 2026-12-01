@@ -132,9 +132,9 @@ class OnuRegistrationService
      *
      * @param  array<string, mixed>  $data
      */
-    public function buildScript(SnmpOlt $olt, array $data): string
+    public function buildScript(SnmpOlt $olt, array $data, bool $preview = false): string
     {
-        return $this->buildFor($olt, $this->prepare($olt, $data));
+        return $this->buildFor($olt, $this->prepare($olt, $data, $preview));
     }
 
     /**
@@ -240,7 +240,7 @@ class OnuRegistrationService
      * @param  array<string, mixed>  $data
      * @return array<string, mixed>
      */
-    private function prepare(SnmpOlt $olt, array $data): array
+    private function prepare(SnmpOlt $olt, array $data, bool $preview = false): array
     {
         // Builder di sini menulis `interface gpon-olt_…`; port EPON (kartu ETG) punya form web
         // sendiri dan belum dibuka untuk aplikasi.
@@ -251,7 +251,7 @@ class OnuRegistrationService
         $data['is_c600'] = SmartOltSupport::isC600($olt);
         // Password ACS disisipkan di server: klien hanya tahu `acs_password_set`. OLT privat
         // partner & OLT demo tidak menerima password ACS Pengaturan (AcsSetting::resolved).
-        $data = AcsSetting::fillPassword($data, olt: $olt);
+        $data = AcsSetting::fillPassword($data, olt: $olt, preview: $preview);
 
         if ($data['is_c600']) {
             // Petakan ke kolom audit bersama (builder C600 membaca key spesifiknya sendiri).

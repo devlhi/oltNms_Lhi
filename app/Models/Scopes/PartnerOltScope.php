@@ -53,6 +53,12 @@ class PartnerOltScope implements Scope
             return;
         }
 
+        // Irisan AND dengan cakupan OLT token API bila request memakai token Sanctum terbatas.
+        // Selalu dijalankan sebelum cabang return agar penugasan user tak pernah dilewati atau diubah.
+        if ($user instanceof User) {
+            ApiTokenOltScope::applyForUser($builder, $model, $user);
+        }
+
         if ($user->isOltScoped()) {
             $column = $model instanceof SnmpOlt ? 'id' : 'snmp_olt_id';
 

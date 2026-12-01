@@ -3,11 +3,13 @@
 namespace Tests\Feature;
 
 use App\Models\AcsSetting;
+use App\Models\SmartOltOnuRegistration;
 use App\Models\SmartOltProfile;
 use App\Models\SnmpOlt;
 use App\Models\User;
 use App\Services\Zte\OnuRegistrationService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Validation\ValidationException;
 use Tests\TestCase;
 
 /**
@@ -187,6 +189,37 @@ class AcsPasswordPartnerTest extends TestCase
         $this->assertStringNotContainsString(self::SECRET, $response->getContent());
     }
 
+    public function test_partial_previews_never_load_or_return_the_real_acs_password(): void
+    {
+        $olt = $this->makeOlt();
+        $partner = User::factory()->partner()->create();
+        $olt->partners()->syncWithoutDetaching([$partner->id]);
+        $this->actingAs($partner);
+
+        foreach (['', 'two words', "u\r\npassword fake"] as $username) {
+            $response = $this->postJson(route('smartolt.register.preview', $olt), [
+                ...$this->payload(), 'acs_username' => $username,
+            ])->assertOk();
+            $this->assertStringNotContainsString(self::SECRET, $response->getContent());
+        }
+
+        $this->assertSame('********', AcsSetting::resolved($olt, preview: true)['password']);
+        $this->assertSame(self::SECRET, AcsSetting::resolved($olt)['password']);
+    }
+
+    public function test_mask_handles_partial_usernames_and_pppoe_echoes(): void
+    {
+        foreach (['', 'two words'] as $username) {
+            $this->assertStringNotContainsString(self::SECRET, AcsSetting::maskScript(
+                "tr069-mgmt 1 acs http://a validate basic username {$username} password ".self::SECRET,
+            ));
+        }
+        $this->assertSame(
+            'wan-ip 1 mode pppoe username user password ******** vlan-profile V100 host 1',
+            AcsSetting::maskScript('wan-ip 1 mode pppoe username user password pppoe-secret vlan-profile V100 host 1'),
+        );
+    }
+
     public function test_mask_keeps_an_empty_password_from_swallowing_the_next_token(): void
     {
         $this->assertSame(
@@ -197,5 +230,133 @@ class AcsPasswordPartnerTest extends TestCase
             'acs http://a validate basic username u password  tag pri 0',
             AcsSetting::maskScript('acs http://a validate basic username u password  tag pri 0'),
         );
+    }
+
+    public function test_custom_acs_url_or_username_with_blank_password_is_rejected_and_old_input_never_leaks_secret(): void
+    {
+        $olt = $this->makeOlt();
+        $partner = User::factory()->partner()->create();
+        $olt->partners()->syncWithoutDetaching([$partner->id]);
+        $admin = User::factory()->admin()->create();
+
+        // 1) Partner assigned to global OLT can still provision flat/API/advanced when URL + username match settings.
+        $this->actingAs($partner, 'sanctum')
+            ->postJson("/api/v1/olts/{$olt->id}/register", [...$this->payload(), 'execute' => false])
+            ->assertOk()
+            ->assertJsonPath('data.status', 'generated');
+
+        // 2) Custom URL or custom username with blank password is rejected across flat web/API, C600, and nested advanced.
+        foreach ([
+            ['acs_url' => 'http://acs.custom.test:7547'],
+            ['acs_username' => 'otheruser'],
+        ] as $override) {
+            $this->actingAs($admin, 'sanctum')
+                ->postJson("/api/v1/olts/{$olt->id}/register", [...$this->payload(), ...$override, 'execute' => false])
+                ->assertStatus(422)
+                ->assertJsonValidationErrors('acs_password');
+
+            $this->actingAs($partner)
+                ->post(route('smartolt.register.store', $olt), [...$this->payload(), ...$override, 'execute' => false])
+                ->assertSessionHasErrors('acs_password');
+
+            // Preview remains placeholder-safe without leaking real secret.
+            $preview = $this->actingAs($partner)
+                ->postJson(route('smartolt.register.preview', $olt), [...$this->payload(), ...$override])
+                ->assertOk();
+            $this->assertStringContainsString('password ********', (string) $preview->json('script'));
+            $this->assertStringNotContainsString(self::SECRET, $preview->getContent());
+        }
+
+        // 3) Nested advanced registration preserves assigned partner on global OLT with matching URL+username,
+        // and rejects custom URL/username without explicit password.
+        $advancedBase = [
+            'serial_number' => 'ZTEGC0800099',
+            'slot' => 1, 'port' => 1, 'onu_id' => 9, 'onu_type' => 'ALL-ONT',
+            'execute' => false,
+            'config' => [
+                'name' => 'AdvPartner',
+                'tconts' => [['id' => 1, 'name' => '1', 'profile' => 'SERVER']],
+                'gemports' => [['id' => 1, 'name' => '1', 'tcont' => 1]],
+                'service_ports' => [['id' => 1, 'vport' => 1, 'user_vlan' => 100, 'vlan' => 100]],
+                'services' => [['name' => 'ServiceName', 'mode' => 'vlanpri', 'gem' => 1, 'cos' => 0, 'vlan' => 100]],
+                'wan_ips' => [],
+                'tr069' => true,
+                'acs_url' => 'http://acs.contoh.test:7547',
+                'acs_username' => 'acspusat',
+                'acs_password' => '',
+            ],
+        ];
+
+        $this->actingAs($partner)
+            ->post(route('smartolt.register.advanced.store', $olt), $advancedBase)
+            ->assertRedirect(route('smartolt.registrations', $olt));
+        $advReg = SmartOltOnuRegistration::where('serial_number', 'ZTEGC0800099')->firstOrFail();
+        $this->assertStringContainsString('password '.self::SECRET, $advReg->cli_script);
+
+        $badAdv = $advancedBase;
+        $badAdv['config']['acs_username'] = 'custom-user';
+        $this->actingAs($partner)
+            ->post(route('smartolt.register.advanced.store', $olt), $badAdv)
+            ->assertSessionHasErrors('config.acs_password');
+
+        // 4) Failed validation on another field never flashes real ACS secret into session old input.
+        $failOtherField = $this->actingAs($admin)
+            ->post(route('smartolt.register.store', $olt), [...$this->payload(), 'vlan' => 99999, 'execute' => false]);
+        $failOtherField->assertSessionHasErrors('vlan');
+        $this->assertNotSame(self::SECRET, session()->getOldInput('acs_password'));
+        $this->assertStringNotContainsString(self::SECRET, json_encode(session()->getOldInput()) ?: '');
+
+        // 5) Direct service call also enforces URL+username pairing.
+        try {
+            app(OnuRegistrationService::class)->buildScript($olt, [...$this->payload(), 'acs_username' => 'other']);
+            $this->fail('Expected ValidationException for mismatched acs_username.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('acs_password', $e->errors());
+        }
+
+        // 6) C600 preserves assigned partner on global OLT with matching URL+username and rejects mismatch.
+        $c600 = SnmpOlt::create([
+            'name' => 'OLT-GLOBAL-C600',
+            'vendor' => 'ZTE C600',
+            'ip' => '10.41.0.55',
+            'snmp_read_community' => 'public',
+            'snmp_version' => 'v2c',
+            'last_test_result' => ['ok' => true, 'system' => ['sys_descr' => 'ZXA10 C600']],
+        ]);
+        $c600->partners()->syncWithoutDetaching([$partner->id]);
+        $c600Partner = $partner->fresh();
+
+        $c600Payload = [
+            'serial_number' => 'ZTEGC6000001',
+            'slot' => 1, 'port' => 1, 'onu_id' => 5,
+            'customer_name' => 'C600 Partner', 'onu_type' => 'F609',
+            'internet_vlan' => 200, 'internet_tcont_profile' => '10MB',
+            'mgmt_vlan' => 601, 'mgmt_tcont_profile' => 'MNG',
+            'mgmt_ip' => '10.200.0.10', 'mgmt_mask' => '255.255.240.0', 'mgmt_gateway' => '10.200.0.1',
+            'acs_url' => 'http://acs.contoh.test:7547',
+            'acs_username' => 'acspusat',
+            'acs_password' => '',
+            'execute' => false,
+        ];
+
+        $this->actingAs($c600Partner, 'sanctum')
+            ->postJson("/api/v1/olts/{$c600->id}/register", $c600Payload)
+            ->assertOk()
+            ->assertJsonPath('data.status', 'generated');
+        $c600Reg = SmartOltOnuRegistration::where('serial_number', 'ZTEGC6000001')->firstOrFail();
+        $this->assertStringContainsString('password '.self::SECRET, $c600Reg->cli_script);
+
+        $this->actingAs($c600Partner, 'sanctum')
+            ->postJson("/api/v1/olts/{$c600->id}/register", [...$c600Payload, 'acs_url' => 'http://acs.custom.test:7547'])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('acs_password');
+
+        // All-stars masked values are not actual passwords on non-preview submissions.
+        foreach (['****', '********'] as $stars) {
+            $this->actingAs($admin, 'sanctum')
+                ->postJson("/api/v1/olts/{$olt->id}/register", [...$this->payload(), 'acs_password' => $stars, 'execute' => false])
+                ->assertStatus(422)
+                ->assertJsonValidationErrors('acs_password');
+        }
     }
 }

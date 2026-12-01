@@ -9,6 +9,7 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cookie;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redirect;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -54,9 +55,22 @@ class ProfileController extends Controller
 
         $user = $request->user();
 
-        Auth::logout();
+        $deleted = DB::transaction(function () use ($user): bool {
+            if ($user->isLastAdmin()) {
+                return false;
+            }
 
-        $user->delete();
+            $user->cleanupForDeletion();
+
+            // Log out before the deleted audit event (its actor FK must still exist).
+            Auth::logout();
+
+            return (bool) $user->delete();
+        });
+
+        if (! $deleted) {
+            return back()->with('error', __('flash.cant_delete_last_admin'));
+        }
 
         $request->session()->invalidate();
         $request->session()->regenerateToken();

@@ -47,6 +47,9 @@ class DemoSeederTest extends TestCase
             ->assertOk()
             ->assertInertia(fn ($page) => $page->has('olts', 1));
 
+        // Akun berbeda memakai sesi berbeda; hash sesi admin tidak boleh ikut ke demo.
+        $this->flushSession();
+
         // User demo hanya melihat OLT demo (2 dari seeder), bukan OLT nyata.
         $this->actingAs($demo)
             ->get(route('smartolt.index'))

@@ -25,7 +25,7 @@
         "tailwindcss": "^3.2.1",
         "vite": "^7.0.7",
         "vitest": "^4.1.10",
-        "vue": "^3.4.0"
+        "vue": "^3.5.46"
     },
     "dependencies": {
         "@lucide/vue": "^1.16.0",

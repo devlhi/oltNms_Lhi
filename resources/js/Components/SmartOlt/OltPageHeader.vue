@@ -1,9 +1,10 @@
 <script setup>
+import SecondaryButton from '@/Components/SecondaryButton.vue';
 import { Link, usePage } from '@inertiajs/vue3';
 import {
-    Archive, Cable, ChevronRight, ClipboardList, Database, LayoutDashboard, Network, Settings2, WifiOff,
+    Archive, Cable, ChevronRight, ClipboardList, Database, LayoutDashboard, Network, Settings2, TerminalSquare, WifiOff,
 } from '@lucide/vue';
-import { computed } from 'vue';
+import { computed, defineAsyncComponent, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 /**
@@ -74,6 +75,22 @@ const isCurrent = (name) => {
 const isActive = (tab) => tab.match.some(isCurrent);
 
 const reachable = computed(() => props.olt.last_test_result?.ok);
+
+// Terminal telnet di kepala halaman. Fail-closed: hanya tampil bila server EKSPLISIT
+// mengirim `can_telnet === true` (gerbang izin), `telnet_ready === true` (kredensial CLI
+// tersimpan & alamat lolos penjaga) dan transport CLI = telnet. Nilai absen/undefined → sembunyi.
+const TelnetWindow = defineAsyncComponent(() => import('@/Components/Shell/TelnetWindow.vue'));
+const canOpenTelnet = computed(() => props.olt?.can_telnet === true
+    && props.olt?.telnet_ready === true
+    && props.olt?.cli_transport === 'telnet');
+const telnetOlt = ref(null);
+const openTelnet = () => {
+    if (!canOpenTelnet.value) return;
+    telnetOlt.value = { id: props.olt.id, name: props.olt.name, ip: props.olt.ip };
+};
+const closeTelnet = () => { telnetOlt.value = null; };
+// Izin/kesiapan dicabut (mis. props Inertia diperbarui) → tutup jendela yang terbuka.
+watch(canOpenTelnet, (ok) => { if (!ok) closeTelnet(); });
 </script>
 
 <template>
@@ -118,12 +135,25 @@ const reachable = computed(() => props.olt.last_test_result?.ok);
                 </p>
             </div>
             <div
-                v-if="$slots.actions"
+                v-if="$slots.actions || canOpenTelnet"
                 class="grid gap-2 [&>a>button]:w-full [&>button]:w-full sm:flex sm:flex-wrap sm:items-center sm:justify-end sm:[&>a>button]:w-auto sm:[&>button]:w-auto"
             >
                 <slot name="actions" />
+                <SecondaryButton
+                    v-if="canOpenTelnet"
+                    type="button"
+                    data-testid="olt-header-telnet"
+                    :title="$t('oltnav.telnet_open_title', { name: olt.name })"
+                    :aria-label="$t('oltnav.telnet_open_title', { name: olt.name })"
+                    @click="openTelnet"
+                >
+                    <TerminalSquare class="h-4 w-4" aria-hidden="true" />
+                    {{ $t('oltnav.telnet_open') }}
+                </SecondaryButton>
             </div>
         </div>
+
+        <TelnetWindow v-if="telnetOlt" :olt="telnetOlt" @close="closeTelnet" />
 
         <nav
             :aria-label="$t('oltnav.sections')"

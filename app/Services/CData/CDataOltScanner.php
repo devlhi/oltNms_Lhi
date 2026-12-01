@@ -39,6 +39,7 @@ class CDataOltScanner
     public function scan(SnmpOlt $olt, bool $walkRx = true): int
     {
         $driver = $this->resolver->resolve($olt);
+        $driverKey = $this->resolver->driverKey($olt);
         $system = $driver->getSystemInfo($olt);
         $ports = $driver->getPorts($olt);
         $onus = ! $walkRx && $driver instanceof SkipsRxWalk
@@ -74,6 +75,9 @@ class CDataOltScanner
         }
 
         $snapshot = $olt->last_test_result ?? [];
+        $snapshot['ok'] = true;
+        $snapshot['error'] = null;
+        $snapshot['driver'] = $driverKey;
         data_set($snapshot, 'system', $system);
         data_set($snapshot, 'ports', $ports);
         data_set($snapshot, 'cdata.firmware_v3', (bool) data_get($system, 'firmware_v3', data_get($snapshot, 'cdata.firmware_v3', false)));
@@ -83,10 +87,9 @@ class CDataOltScanner
         // HiOSO punya layout panel sendiri (HA7304) + status PON dari ONU online ($ports turunan).
         // HSGQ belum punya panel (tata letak port fisiknya belum diketahui) → tanpa faceplate.
         try {
-            $driver = $this->resolver->driverKey($olt);
             $panel = match (true) {
-                SmartOltSupport::isHioso($driver) => $this->hiosoFaceplate->build($olt, $ports),
-                SmartOltSupport::isHsgq($driver) => null,
+                SmartOltSupport::isHioso($driverKey) => $this->hiosoFaceplate->build($olt, $ports),
+                SmartOltSupport::isHsgq($driverKey) => null,
                 default => $this->faceplate->collect($olt),
             };
 

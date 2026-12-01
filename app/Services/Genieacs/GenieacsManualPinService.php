@@ -54,8 +54,12 @@ class GenieacsManualPinService
             // Yang sudah berpasangan hanya tampil bila OLT-nya terlihat oleh
             // pengguna ini (PartnerOltScope) — operator ber-penugasan tak ikut
             // melihat pelanggan OLT yang bukan bagiannya.
-            ->where(fn ($q) => $q->whereNull('snmp_olt_id')
-                ->orWhereIn('snmp_olt_id', SnmpOlt::query()->select('id')))
+            ->where(function ($q) {
+                $q->whereIn('snmp_olt_id', SnmpOlt::query()->select('id'));
+                if (! auth()->user()?->isOltScoped()) {
+                    $q->orWhereNull('snmp_olt_id');
+                }
+            })
             ->when($term !== '', function ($query) use ($term) {
                 // `LOWER(kolom) LIKE ?` — bukan `ilike` — karena test berjalan di
                 // sqlite sedangkan produksi PostgreSQL; teknisi mengetik
@@ -134,7 +138,8 @@ class GenieacsManualPinService
         // Device yang sedang dipegang OLT yang tak terlihat oleh pengguna ini
         // tidak boleh "diambil": menyematkannya ke ONU sendiri sama dengan
         // mendapat akses baca & ubah WiFi ke ONU pelanggan orang lain.
-        if ($device->snmp_olt_id !== null && ! SnmpOlt::query()->whereKey($device->snmp_olt_id)->exists()) {
+        if (($device->snmp_olt_id === null && auth()->user()?->isOltScoped())
+            || ($device->snmp_olt_id !== null && ! SnmpOlt::query()->whereKey($device->snmp_olt_id)->exists())) {
             return ['ok' => false, 'error' => 'device_not_found'];
         }
 

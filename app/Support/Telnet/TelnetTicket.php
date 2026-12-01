@@ -2,6 +2,7 @@
 
 namespace App\Support\Telnet;
 
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Str;
@@ -85,8 +86,19 @@ class TelnetTicket
             return null;
         }
 
-        Cache::forget(self::CACHE_PREFIX.$ticket['j']);
+        try {
+            return Cache::lock('telnet_ticket_lock:'.$ticket['j'], 5)->block(2, function () use ($token) {
+                // A competing connection may have consumed the ticket while we waited.
+                $ticket = self::verify($token);
+                if ($ticket === null) {
+                    return null;
+                }
 
-        return $ticket;
+                return Cache::pull(self::CACHE_PREFIX.$ticket['j']) !== null ? $ticket : null;
+            });
+        } catch (LockTimeoutException) {
+            // Never accept a ticket when exclusive consumption could not be obtained.
+            return null;
+        }
     }
 }

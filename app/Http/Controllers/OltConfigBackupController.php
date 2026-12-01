@@ -50,6 +50,8 @@ class OltConfigBackupController extends Controller
 
     public function store(SnmpOlt $olt, OltConfigBackupService $service): RedirectResponse
     {
+        $this->authorizeSecretAccess($olt);
+
         // Backup manual berjalan sinkron; running-config OLT besar bisa perlu puluhan detik.
         @set_time_limit(180);
 
@@ -69,6 +71,8 @@ class OltConfigBackupController extends Controller
 
     public function toggle(SnmpOlt $olt): RedirectResponse
     {
+        $this->authorizeSecretAccess($olt);
+
         $enabled = ! $olt->config_backup_enabled;
         $olt->update(['config_backup_enabled' => $enabled]);
 

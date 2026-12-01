@@ -2,7 +2,9 @@
 
 namespace App\Services;
 
+use App\Models\AcsSetting;
 use App\Support\SmartOltSupport;
+use RuntimeException;
 
 class ZteProvisioningScriptBuilder
 {
@@ -104,13 +106,18 @@ class ZteProvisioningScriptBuilder
             return [];
         }
 
+        $password = self::cli((string) ($data['acs_password'] ?? ''));
+        if ($password === AcsSetting::PASSWORD_REUSE) {
+            throw new RuntimeException('ACS password sentinel cannot be emitted in a CLI script.');
+        }
+
         return [
             'tr069-mgmt 1 state unlock',
             sprintf(
                 'tr069-mgmt 1 acs %s validate basic username %s password %s',
                 self::cli((string) $data['acs_url']),
                 self::cli((string) $data['acs_username']),
-                self::cli((string) $data['acs_password']),
+                $password,
             ),
         ];
     }

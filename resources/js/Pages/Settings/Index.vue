@@ -35,6 +35,14 @@ const flash = computed(() => page.props.flash ?? {});
 
 const { t } = useI18n({ useScope: 'global' });
 
+// Trust only catalog markup; never let interpolated data become HTML.
+const htmlText = (value) => String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 // Label tab dirakit reaktif dari i18n agar ikut berganti saat switch bahasa.
 const tabs = computed(() => [
     { key: 'general', label: t('settings.tab_general'), icon: SlidersHorizontal },
@@ -44,7 +52,7 @@ const tabs = computed(() => [
     { key: 'fcm', label: t('settings.tab_fcm'), icon: Smartphone },
     { key: 'api', label: t('settings.tab_api'), icon: KeyRound },
 ]);
-const activeTab = ref('general');
+const activeTab = ref(props.api?.new_token ? 'api' : 'general');
 
 /* ------------------------------------------------------------------ */
 /* Tab: Umum (general)                                                 */
@@ -266,13 +274,103 @@ const fcmLastSent = computed(() =>
 /* ------------------------------------------------------------------ */
 /* Tab: API & Token                                                    */
 /* ------------------------------------------------------------------ */
-const tokenForm = useForm({ name: '' });
+const defaultPreset = computed(() => props.api.default_preset || 'goradius');
+const tokenPresets = computed(() => props.api.presets ?? {});
+const permissionOptions = computed(() => (props.api.permissions ?? []).filter((ability) => ability !== '*'));
+const oltOptions = computed(() => props.api.olts ?? []);
+const maxExpiresDays = computed(() => Math.min(Number(props.api.max_expires_days) || 3650, 3650));
+const tokenForm = useForm({
+    name: '',
+    preset: defaultPreset.value,
+    permissions: [...(props.api.presets?.[defaultPreset.value] ?? [])],
+    all_olts: false,
+    olt_ids: [],
+    expires_days: '',
+});
+const firstError = (errors, keys) => {
+    for (const key of keys) {
+        if (errors?.[key]) return errors[key];
+        const nested = Object.keys(errors ?? {}).find((k) => k.startsWith(`${key}.`));
+        if (nested) return errors[nested];
+    }
+    return '';
+};
+const advancedPermissions = ref(false);
+const fullToken = computed(() => tokenForm.preset === 'full');
+const selectedTokenPermissions = computed(() => (tokenForm.preset === 'custom'
+    ? tokenForm.permissions
+    : (tokenPresets.value[tokenForm.preset] ?? [])));
+const tokenScopeValid = computed(() => tokenForm.all_olts === true
+    ? tokenForm.olt_ids.length === 0
+    : !fullToken.value && tokenForm.olt_ids.length > 0);
+const tokenExpiryValid = computed(() => tokenForm.expires_days === '' || tokenForm.expires_days === null
+    || (/^\d+$/.test(String(tokenForm.expires_days))
+        && Number(tokenForm.expires_days) >= 1 && Number(tokenForm.expires_days) <= maxExpiresDays.value));
+const canCreateToken = computed(() => props.api.enabled === true && !tokenForm.processing
+    && tokenForm.name.trim() !== '' && selectedTokenPermissions.value.length > 0
+    && tokenScopeValid.value && tokenExpiryValid.value);
+
+const permissionLabels = {
+    'olt:read': 'olt_read',
+    'onu:rename': 'onu_rename',
+    'onu:vlan': 'onu_vlan',
+    'onu:control': 'onu_control',
+    'onu:delete': 'onu_delete',
+    'olt:vlan': 'olt_vlan',
+    'olt:config:save': 'olt_config_save',
+    'olt:telnet': 'olt_telnet',
+};
+const sensitivePermission = (ability) => ['onu:delete', 'olt:vlan', 'olt:telnet'].includes(ability);
+const permissionLabel = (ability) => (permissionLabels[ability]
+    ? t(`settings.api_key_perm_${permissionLabels[ability]}`) : ability);
+const presetHint = computed(() => t(`settings.api_key_preset_${tokenForm.preset}_hint`));
+const applyTokenPreset = () => {
+    if (tokenForm.preset === 'full') {
+        tokenForm.permissions = [];
+        tokenForm.olt_ids = [];
+        advancedPermissions.value = false;
+        return;
+    }
+    if (tokenForm.preset === 'custom') {
+        if (tokenForm.permissions.length === 0) {
+            tokenForm.permissions = [...(tokenPresets.value.goradius ?? [])].filter((ability) => ability !== '*');
+        }
+        advancedPermissions.value = true;
+        return;
+    }
+    tokenForm.permissions = [...(tokenPresets.value[tokenForm.preset] ?? [])].filter((ability) => ability !== '*');
+    advancedPermissions.value = false;
+};
+const toggleAdvancedPermissions = () => {
+    if (!advancedPermissions.value && tokenForm.preset !== 'custom') {
+        tokenForm.permissions = selectedTokenPermissions.value.filter((ability) => ability !== '*');
+    }
+    advancedPermissions.value = !advancedPermissions.value;
+};
+const toggleTokenPermission = (ability, selected) => {
+    tokenForm.preset = 'custom';
+    tokenForm.permissions = selected
+        ? [...new Set([...tokenForm.permissions, ability])]
+        : tokenForm.permissions.filter((value) => value !== ability);
+};
+const setAllTokenOlts = (checked) => {
+    tokenForm.all_olts = checked === true;
+    if (tokenForm.all_olts) tokenForm.olt_ids = [];
+};
+const scopeLabel = (token) => {
+    const mode = ['wildcard', 'all', 'restricted'].includes(token.olt_scope_mode) ? token.olt_scope_mode : 'none';
+    return t(`settings.api_key_scope_${mode}`, { n: token.olt_ids?.length ?? 0 });
+};
+const scopedOltNames = (token) => (token.olts ?? []).map((olt) => olt.name || `#${olt.id}`).join(', ');
+const listedTokenPermissions = (token) => (token.abilities ?? []).filter((ability) => !ability.startsWith('olt-scope:') && !/^olt:\d+$/.test(ability));
 
 const createToken = () => {
+    if (!canCreateToken.value) return;
     tokenForm.post(route('settings.api-tokens.store'), {
         preserveScroll: true,
         onSuccess: () => {
-            tokenForm.reset('name');
+            tokenForm.reset();
+            advancedPermissions.value = false;
             activeTab.value = 'api';
         },
     });
@@ -1149,7 +1247,7 @@ const copyText = async (text, key) => {
                                         <component :is="copied === 'base' ? Check : Copy" class="h-4 w-4" :class="copied === 'base' ? 'text-emerald-400' : ''" />
                                     </SecondaryButton>
                                 </div>
-                                <p class="mt-1 text-xs text-slate-400" v-html="$t('settings.api_base_hint', { url: api.base_url })"></p>
+                                <p class="mt-1 text-xs text-slate-400" v-html="$t('settings.api_base_hint', { url: htmlText(api.base_url) })"></p>
                             </div>
 
                             <div>
@@ -1196,25 +1294,181 @@ const copyText = async (text, key) => {
                         </div>
 
                         <div class="p-5 sm:p-6">
-                            <form class="flex flex-col gap-3 sm:flex-row sm:items-end" @submit.prevent="createToken">
-                                <div class="flex-1">
-                                    <InputLabel for="token_name" :value="$t('settings.token_name')" />
-                                    <TextInput
-                                        id="token_name"
-                                        v-model="tokenForm.name"
-                                        type="text"
-                                        class="mt-1 block w-full"
-                                        maxlength="60"
-                                        :placeholder="$t('settings.token_name_placeholder')"
-                                    />
-                                    <InputError :message="tokenForm.errors.name" class="mt-2" />
+                            <form class="space-y-5" data-testid="api-key-form" @submit.prevent="createToken">
+                                <div class="grid gap-4 sm:grid-cols-2">
+                                    <div>
+                                        <InputLabel for="token_name" :value="$t('settings.token_name')" />
+                                        <TextInput
+                                            id="token_name"
+                                            v-model="tokenForm.name"
+                                            type="text"
+                                            class="mt-1 block w-full"
+                                            maxlength="60"
+                                            :placeholder="$t('settings.token_name_placeholder')"
+                                        />
+                                        <InputError :message="tokenForm.errors.name" class="mt-2" />
+                                    </div>
+
+                                    <div>
+                                        <InputLabel for="token_expires_days" :value="$t('settings.api_key_expires_label')" />
+                                        <input
+                                            id="token_expires_days"
+                                            v-model="tokenForm.expires_days"
+                                            type="number"
+                                            min="1"
+                                            :max="maxExpiresDays"
+                                            step="1"
+                                            class="mt-1 block min-h-11 w-full rounded-lg border-white/10 bg-slate-900/60 text-slate-100 shadow-inner shadow-black/20 placeholder:text-slate-500 focus:border-cyan-500 focus:ring-cyan-500"
+                                            data-testid="api-key-expires-days"
+                                            :placeholder="$t('settings.api_key_expires_placeholder', { max: maxExpiresDays })"
+                                        />
+                                        <p class="mt-1 text-xs text-slate-400">{{ $t('settings.api_key_expires_hint', { max: maxExpiresDays }) }}</p>
+                                        <InputError :message="tokenForm.errors.expires_days" class="mt-2" />
+                                    </div>
                                 </div>
-                                <PrimaryButton :disabled="tokenForm.processing || !tokenForm.name.trim() || !api.enabled" class="shrink-0">
-                                    <Plus class="mr-2 h-4 w-4" />
-                                    {{ $t('settings.create_token') }}
-                                </PrimaryButton>
+
+                                <!-- Preset & izin akses -->
+                                <div class="rounded-lg border border-white/10 bg-canvas-3/40 p-4 space-y-3">
+                                    <div class="flex flex-wrap items-center justify-between gap-2">
+                                        <InputLabel for="token_preset" :value="$t('settings.api_key_preset_label')" />
+                                        <button
+                                            v-if="!fullToken"
+                                            type="button"
+                                            data-testid="api-key-advanced-toggle"
+                                            class="text-xs font-medium text-cyan-300 hover:text-cyan-200 focus:outline-none focus-visible:underline"
+                                            @click="toggleAdvancedPermissions"
+                                        >
+                                            {{ advancedPermissions ? $t('settings.api_key_advanced_hide') : $t('settings.api_key_advanced_show') }}
+                                        </button>
+                                    </div>
+
+                                    <select
+                                        id="token_preset"
+                                        v-model="tokenForm.preset"
+                                        data-testid="api-key-preset"
+                                        class="block w-full rounded-lg border-white/10 bg-slate-900/60 text-sm text-slate-100 shadow-inner shadow-black/20 focus:border-cyan-500 focus:ring-cyan-500"
+                                        @change="applyTokenPreset"
+                                    >
+                                        <option value="goradius">{{ $t('settings.api_key_preset_goradius') }}</option>
+                                        <option value="read_only">{{ $t('settings.api_key_preset_read_only') }}</option>
+                                        <option value="custom">{{ $t('settings.api_key_preset_custom') }}</option>
+                                        <option value="full">{{ $t('settings.api_key_preset_full') }}</option>
+                                    </select>
+                                    <p class="text-xs text-slate-400">{{ presetHint }}</p>
+
+                                    <div
+                                        v-if="fullToken"
+                                        data-testid="api-key-full-warning"
+                                        class="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200"
+                                    >
+                                        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                                        <span>{{ $t('settings.api_key_full_warning') }}</span>
+                                    </div>
+
+                                    <div v-else-if="!advancedPermissions" class="flex flex-wrap gap-1.5" data-testid="api-key-preset-chips">
+                                        <span
+                                            v-for="ability in selectedTokenPermissions"
+                                            :key="ability"
+                                            class="inline-flex items-center rounded-md border border-cyan-500/25 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200"
+                                        >
+                                            {{ ability }}
+                                        </span>
+                                    </div>
+
+                                    <div v-if="!fullToken && advancedPermissions" class="space-y-2 pt-1" data-testid="api-key-permissions-matrix">
+                                        <p class="text-xs text-slate-400">
+                                            {{ $t('settings.api_key_permissions_selected', { n: tokenForm.permissions.length }) }}
+                                        </p>
+                                        <div class="grid gap-2 sm:grid-cols-2">
+                                            <label
+                                                v-for="ability in permissionOptions"
+                                                :key="ability"
+                                                class="flex items-start gap-2.5 rounded-lg border px-3 py-2 text-xs transition-colors"
+                                                :class="sensitivePermission(ability)
+                                                    ? 'border-amber-500/25 bg-amber-500/5 hover:border-amber-500/40'
+                                                    : 'border-white/10 bg-slate-900/40 hover:border-white/20'"
+                                            >
+                                                <Checkbox
+                                                    :checked="tokenForm.permissions.includes(ability)"
+                                                    :data-testid="`api-key-perm-${ability}`"
+                                                    class="mt-0.5"
+                                                    @update:checked="(val) => toggleTokenPermission(ability, val)"
+                                                />
+                                                <span class="min-w-0">
+                                                    <span class="block font-medium" :class="sensitivePermission(ability) ? 'text-amber-200' : 'text-slate-100'">
+                                                        {{ permissionLabel(ability) }}
+                                                    </span>
+                                                    <span class="block font-mono text-[11px] text-slate-400">{{ ability }}</span>
+                                                </span>
+                                            </label>
+                                        </div>
+                                    </div>
+
+                                    <InputError :message="firstError(tokenForm.errors, ['preset', 'permissions'])" />
+                                </div>
+
+                                <!-- Cakupan OLT (wajib eksplisit) -->
+                                <div class="rounded-lg border border-white/10 bg-canvas-3/40 p-4 space-y-3">
+                                    <div>
+                                        <InputLabel :value="$t('settings.api_key_olt_scope_label')" />
+                                        <p class="mt-0.5 text-xs text-slate-400">{{ $t('settings.api_key_olt_scope_hint') }}</p>
+                                    </div>
+
+                                    <label class="flex items-start gap-2.5 rounded-lg border border-white/10 bg-slate-900/50 px-3 py-2.5 text-xs">
+                                        <Checkbox
+                                            :checked="tokenForm.all_olts"
+                                            data-testid="api-key-all-olts"
+                                            class="mt-0.5"
+                                            @update:checked="setAllTokenOlts"
+                                        />
+                                        <span>
+                                            <span class="block font-medium text-white">{{ $t('settings.api_key_all_olts') }}</span>
+                                            <span class="block text-slate-400">{{ $t('settings.api_key_all_olts_hint') }}</span>
+                                        </span>
+                                    </label>
+
+                                    <div v-if="!fullToken && !tokenForm.all_olts" class="space-y-2" data-testid="api-key-olt-list">
+                                        <p v-if="oltOptions.length === 0" class="text-xs text-slate-500">
+                                            {{ $t('settings.api_key_olts_empty') }}
+                                        </p>
+                                        <div v-else class="grid max-h-48 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
+                                            <label
+                                                v-for="olt in oltOptions"
+                                                :key="olt.id"
+                                                class="flex items-start gap-2.5 rounded-lg border border-white/10 bg-slate-900/40 px-3 py-2 text-xs hover:border-cyan-500/40"
+                                            >
+                                                <Checkbox
+                                                    v-model:checked="tokenForm.olt_ids"
+                                                    :value="olt.id"
+                                                    :data-testid="`api-key-olt-${olt.id}`"
+                                                    class="mt-0.5"
+                                                />
+                                                <span class="min-w-0">
+                                                    <span class="block truncate font-medium text-slate-100">{{ olt.name }}</span>
+                                                    <span class="block font-mono text-[11px] text-slate-400">{{ olt.ip }}</span>
+                                                </span>
+                                            </label>
+                                        </div>
+                                    </div>
+
+                                    <p v-if="!tokenScopeValid" class="text-xs text-amber-300/90" data-testid="api-key-scope-hint">
+                                        {{ $t('settings.api_key_scope_required_hint') }}
+                                    </p>
+                                    <InputError :message="firstError(tokenForm.errors, ['all_olts', 'olt_ids'])" />
+                                </div>
+
+                                <div class="flex flex-wrap items-center gap-3">
+                                    <PrimaryButton
+                                        data-testid="api-key-submit"
+                                        :disabled="!canCreateToken"
+                                        class="shrink-0"
+                                    >
+                                        <Plus class="mr-2 h-4 w-4" />
+                                        {{ $t('settings.create_token') }}
+                                    </PrimaryButton>
+                                    <p v-if="!api.enabled" class="text-xs text-amber-300/90">{{ $t('settings.api_enable_first') }}</p>
+                                </div>
                             </form>
-                            <p v-if="!api.enabled" class="mt-2 text-xs text-amber-300/90">{{ $t('settings.api_enable_first') }}</p>
 
                             <!-- Daftar token -->
                             <div class="mt-6">
@@ -1224,23 +1478,59 @@ const copyText = async (text, key) => {
                                 </div>
 
                                 <!-- Desktop: tabel -->
-                                <div v-else class="hidden overflow-hidden rounded-lg border border-white/10 sm:block">
-                                    <table class="min-w-full divide-y divide-white/10 text-xs">
+                                <div v-else class="hidden overflow-x-auto rounded-lg border border-white/10 sm:block">
+                                    <table data-testid="api-key-table" class="min-w-full divide-y divide-white/10 text-xs">
                                         <thead class="bg-canvas-3/40 text-xs uppercase tracking-wide text-slate-500">
                                             <tr>
                                                 <th class="px-4 py-2.5 text-left font-medium">{{ $t('settings.col_name') }}</th>
-                                                <th class="px-4 py-2.5 text-left font-medium">{{ $t('settings.col_created') }}</th>
+                                                <th class="px-4 py-2.5 text-left font-medium">{{ $t('settings.api_key_col_permissions') }}</th>
+                                                <th class="px-4 py-2.5 text-left font-medium">{{ $t('settings.api_key_col_scope') }}</th>
+                                                <th class="px-4 py-2.5 text-left font-medium">{{ $t('settings.api_key_col_expires') }}</th>
                                                 <th class="px-4 py-2.5 text-left font-medium">{{ $t('settings.col_last_used') }}</th>
                                                 <th class="px-4 py-2.5 text-right font-medium">{{ $t('common.actions') }}</th>
                                             </tr>
                                         </thead>
                                         <tbody class="divide-y divide-white/5">
-                                            <tr v-for="t in api.tokens" :key="t.id" class="hover:bg-white/5">
-                                                <td class="px-4 py-3 font-medium text-white">{{ t.name }}</td>
-                                                <td class="px-4 py-3 text-slate-400">{{ formatDateTime(t.created_at) }}</td>
-                                                <td class="px-4 py-3 text-slate-400">{{ t.last_used_at ? formatDateTime(t.last_used_at) : $t('settings.never') }}</td>
-                                                <td class="px-4 py-3 text-right">
-                                                    <button type="button" class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/10" @click="revokeToken(t.id)">
+                                            <tr v-for="tok in api.tokens" :key="tok.id" class="hover:bg-white/5">
+                                                <td class="px-4 py-3 align-top">
+                                                    <p class="font-medium text-white">{{ tok.name }}</p>
+                                                    <p class="mt-0.5 text-[11px] text-slate-500">{{ formatDateTime(tok.created_at) }}</p>
+                                                </td>
+                                                <td class="px-4 py-3 align-top">
+                                                    <span
+                                                        v-if="tok.is_wildcard"
+                                                        class="inline-flex rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] text-amber-200"
+                                                    >
+                                                        {{ $t('settings.api_key_badge_wildcard') }}
+                                                    </span>
+                                                    <div v-else class="flex flex-wrap gap-1">
+                                                        <span
+                                                            v-for="ability in listedTokenPermissions(tok)"
+                                                            :key="ability"
+                                                            class="inline-flex rounded border border-white/10 bg-slate-900/60 px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
+                                                        >
+                                                            {{ ability }}
+                                                        </span>
+                                                    </div>
+                                                </td>
+                                                <td class="px-4 py-3 align-top text-slate-300">
+                                                    <p class="font-medium">{{ scopeLabel(tok) }}</p>
+                                                    <p v-if="tok.olt_scope_mode === 'restricted' && scopedOltNames(tok)" class="mt-0.5 max-w-[200px] truncate text-[11px] text-slate-400" :title="scopedOltNames(tok)">
+                                                        {{ scopedOltNames(tok) }}
+                                                    </p>
+                                                </td>
+                                                <td class="px-4 py-3 align-top text-slate-400">
+                                                    <template v-if="tok.expires_at">
+                                                        <span>{{ formatDateTime(tok.expires_at) }}</span>
+                                                        <span v-if="tok.is_expired" class="ml-1.5 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
+                                                            {{ $t('settings.api_key_expired') }}
+                                                        </span>
+                                                    </template>
+                                                    <span v-else>{{ $t('settings.api_key_no_expiry') }}</span>
+                                                </td>
+                                                <td class="px-4 py-3 align-top text-slate-400">{{ tok.last_used_at ? formatDateTime(tok.last_used_at) : $t('settings.never') }}</td>
+                                                <td class="px-4 py-3 align-top text-right">
+                                                    <button type="button" class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/10" @click="revokeToken(tok.id)">
                                                         <Trash2 class="h-3.5 w-3.5" />
                                                         {{ $t('settings.revoke') }}
                                                     </button>
@@ -1252,17 +1542,40 @@ const copyText = async (text, key) => {
 
                                 <!-- Mobile: kartu -->
                                 <div v-if="api.tokens.length > 0" class="space-y-3 sm:hidden">
-                                    <div v-for="t in api.tokens" :key="t.id" class="rounded-lg border border-white/10 bg-canvas-3/40 p-4">
+                                    <div v-for="tok in api.tokens" :key="tok.id" class="rounded-lg border border-white/10 bg-canvas-3/40 p-4">
                                         <div class="flex items-start justify-between gap-3">
-                                            <p class="min-w-0 break-words font-medium text-white">{{ t.name }}</p>
-                                            <button type="button" class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/10" @click="revokeToken(t.id)">
+                                            <p class="min-w-0 break-words font-medium text-white">{{ tok.name }}</p>
+                                            <button type="button" class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/10" @click="revokeToken(tok.id)">
                                                 <Trash2 class="h-3.5 w-3.5" />
                                                 {{ $t('settings.revoke') }}
                                             </button>
                                         </div>
+                                        <div class="mt-2 flex flex-wrap gap-1">
+                                            <span
+                                                v-if="tok.is_wildcard"
+                                                class="inline-flex rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] text-amber-200"
+                                            >
+                                                {{ $t('settings.api_key_badge_wildcard') }}
+                                            </span>
+                                            <span
+                                                v-for="ability in (tok.is_wildcard ? [] : listedTokenPermissions(tok))"
+                                                :key="ability"
+                                                class="inline-flex rounded border border-white/10 bg-slate-900/60 px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
+                                            >
+                                                {{ ability }}
+                                            </span>
+                                        </div>
                                         <dl class="mt-2 space-y-1 text-xs text-slate-400">
-                                            <div class="flex justify-between gap-3"><dt>{{ $t('settings.col_created') }}</dt><dd class="text-slate-300">{{ formatDateTime(t.created_at) }}</dd></div>
-                                            <div class="flex justify-between gap-3"><dt>Terakhir dipakai</dt><dd class="text-slate-300">{{ t.last_used_at ? formatDateTime(t.last_used_at) : $t('settings.never') }}</dd></div>
+                                            <div class="flex justify-between gap-3">
+                                                <dt>{{ $t('settings.api_key_col_scope') }}</dt>
+                                                <dd class="text-right text-slate-300">{{ scopeLabel(tok) }}<span v-if="tok.olt_scope_mode === 'restricted' && scopedOltNames(tok)"> · {{ scopedOltNames(tok) }}</span></dd>
+                                            </div>
+                                            <div class="flex justify-between gap-3">
+                                                <dt>{{ $t('settings.api_key_col_expires') }}</dt>
+                                                <dd class="text-slate-300">{{ tok.expires_at ? formatDateTime(tok.expires_at) : $t('settings.api_key_no_expiry') }}</dd>
+                                            </div>
+                                            <div class="flex justify-between gap-3"><dt>{{ $t('settings.col_created') }}</dt><dd class="text-slate-300">{{ formatDateTime(tok.created_at) }}</dd></div>
+                                            <div class="flex justify-between gap-3"><dt>{{ $t('settings.col_last_used') }}</dt><dd class="text-slate-300">{{ tok.last_used_at ? formatDateTime(tok.last_used_at) : $t('settings.never') }}</dd></div>
                                         </dl>
                                     </div>
                                 </div>

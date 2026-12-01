@@ -82,16 +82,37 @@ class ReportController extends Controller
             $handle = fopen('php://output', 'w');
             // BOM agar Excel mengenali UTF-8.
             fwrite($handle, "\xEF\xBB\xBF");
-            fputcsv($handle, array_column($report['columns'], 'label'));
+            fputcsv($handle, array_map(fn ($column) => $this->csvCell($column['label']), $report['columns']));
             foreach ($report['rows'] as $row) {
                 $line = [];
                 foreach ($report['columns'] as $column) {
-                    $line[] = $row[$column['key']] ?? '';
+                    $line[] = $this->csvCell($row[$column['key']] ?? '', $column['key']);
                 }
                 fputcsv($handle, $line);
             }
             fclose($handle);
         }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
+    }
+
+    private function csvCell(mixed $value, ?string $key = null): mixed
+    {
+        if (! is_string($value) || $value === '') {
+            return $value;
+        }
+
+        if (preg_match('/^[=+@\t\r]/', $value) === 1) {
+            return "'".$value;
+        }
+
+        // ReportService formats numeric RX readings as "-21.30 dBm". Only this
+        // column's exact numeric/unit format is exempt, never arbitrary text.
+        $isRxReading = $key === 'rx_power' && preg_match('/\A-\d+(?:\.\d+)? dBm\z/', $value) === 1;
+
+        if ($value[0] === '-' && ! is_numeric($value) && ! $isRxReading) {
+            return "'".$value;
+        }
+
+        return $value;
     }
 
     public function exportPdf(Request $request)

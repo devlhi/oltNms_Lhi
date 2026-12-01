@@ -2,6 +2,7 @@
 
 namespace App\Services\Zte;
 
+use App\Models\AcsSetting;
 use App\Models\SmartOltProfile;
 use App\Models\SnmpOlt;
 
@@ -20,7 +21,7 @@ class OnuRegistrationFormDefaults
         $slot = (int) $slot;
         $port = (int) $port;
 
-        $acs = config('services.acs');
+        $acs = AcsSetting::resolved($olt, preview: true);
 
         return [
             'serial_number' => $serialNumber,

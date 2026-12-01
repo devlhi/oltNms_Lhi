@@ -29,9 +29,10 @@ class ContentSecurityPolicy
 
         $response = $next($request);
 
-        // Jangan paksakan CSP saat dev lokal (vite HMR @ localhost:5173 memakai
-        // skrip inline + websocket yang akan diblokir), dan hanya untuk HTML.
-        if (app()->isLocal() || ! $this->isHtml($response)) {
+        // Jangan paksakan CSP saat dev lokal dengan Vite HMR aktif (vite HMR @ localhost:5173
+        // memakai skrip inline + websocket yang akan diblokir), dan hanya untuk HTML.
+        // Saat lokal memakai aset build, CSP tetap aktif seperti produksi.
+        if ((app()->isLocal() && Vite::isRunningHot()) || ! $this->isHtml($response)) {
             return $response;
         }
 

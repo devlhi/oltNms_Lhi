@@ -7,6 +7,8 @@ use App\Models\SnmpOlt;
 use App\Services\CData\CDataGponPortService;
 use App\Services\OltPortLabelService;
 use App\Support\AuditLogger;
+use App\Support\CliCredentials;
+use App\Support\OltTargetGuard;
 use App\Support\SmartOltSupport;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -288,6 +290,13 @@ class CDataGponPortController extends Controller
             'ip' => $olt->ip,
             'driver' => $driver,
             'cli_transport' => $olt->cli_transport,
+            // Tombol Telnet hanya untuk yang lolos gerbang server (TelnetSessionController).
+            'can_telnet' => (bool) auth()->user()?->canAccessOltSecrets($olt),
+            'telnet_ready' => $olt->cli_transport === 'telnet'
+                && filled($olt->cli_username)
+                && filled($olt->cli_password)
+                && CliCredentials::isSafe($olt)
+                && OltTargetGuard::allows($olt),
             'capabilities' => SmartOltSupport::capabilities($driver, $olt),
             'model' => data_get($olt->last_test_result, 'panel.device.model'),
         ];

@@ -3,6 +3,7 @@
 namespace App\Services\Hioso;
 
 use App\Models\SnmpOlt;
+use App\Support\CliCredentials;
 use App\Support\OltTargetGuard;
 use App\Support\SmartOltSupport;
 use App\Support\Telnet\TelnetIacFilter;
@@ -188,6 +189,7 @@ class HiosoCliWriteService
         // HA7304 tetap null (tanpa IAC, seperti semula). Reset tiap openSession (filter stateful).
         $this->iac = SmartOltSupport::isHiosoHa7302($olt) ? new TelnetIacFilter : null;
 
+        CliCredentials::assertSafe($olt);
         OltTargetGuard::assertAllowed($olt);
 
         $connection = @fsockopen($olt->ip, (int) ($olt->cli_port ?: 23), $errno, $errstr, 12);
@@ -198,22 +200,27 @@ class HiosoCliWriteService
         stream_set_timeout($connection, 2);
         stream_set_blocking($connection, false);
 
-        $this->readUntil($connection, '/(user ?name|login|username)\s*:\s*$/i', 15);
-        fwrite($connection, $olt->cli_username."\r\n");
+        try {
+            $this->readUntil($connection, '/(user ?name|login|username)\s*:\s*$/i', 15);
+            fwrite($connection, $olt->cli_username."\r\n");
 
-        if (SmartOltSupport::isHiosoHa7302($olt)) {
-            // HA7302: login 3-lapis (Password → Access Password → Enable Password). Jawab tiap prompt
-            // password dengan cli_password, kirim `enable` di prompt `>`, berhenti di prompt `#`.
-            $this->loginMultiTier($connection, $olt);
+            if (SmartOltSupport::isHiosoHa7302($olt)) {
+                // HA7302: login 3-lapis (Password → Access Password → Enable Password).
+                $this->loginMultiTier($connection, $olt);
 
-            return $connection;
+                return $connection;
+            }
+
+            $this->readUntil($connection, '/(password|passwd)\s*:\s*$/i', 20);
+            fwrite($connection, ((string) $olt->cli_password)."\r\n");
+            $this->readUntil($connection, '/[\w\-.()\/]+\s*[>#]\s*$/', 12); // EPON>
+            fwrite($connection, "enable\r\n");
+            $this->readUntil($connection, '/#\s*$/', 8); // EPON#
+        } catch (\Throwable $exception) {
+            fclose($connection);
+
+            throw $exception;
         }
-
-        $this->readUntil($connection, '/(password|passwd)\s*:\s*$/i', 20);
-        fwrite($connection, ((string) $olt->cli_password)."\r\n");
-        $this->readUntil($connection, '/[\w\-.()\/]+\s*[>#]\s*$/', 12); // EPON>
-        fwrite($connection, "enable\r\n");
-        $this->readUntil($connection, '/#\s*$/', 8); // EPON#
 
         return $connection;
     }
@@ -252,7 +259,7 @@ class HiosoCliWriteService
             // Tak ada prompt dikenali dalam jendela → pancing dengan Enter, lalu coba lagi.
             fwrite($connection, "\r\n");
         }
-        // Tak mencapai `#` → biarkan; command berikutnya akan gagal & dilaporkan detectError.
+        throw new RuntimeException(__('olt.cli_login_failed'));
     }
 
     /**
@@ -323,7 +330,19 @@ class HiosoCliWriteService
         while (microtime(true) - $start < $max) {
             $chunk = fread($connection, 8192);
 
-            if ($chunk === '' || $chunk === false) {
+            if ($chunk === false) {
+                throw new RuntimeException(__('olt.cli_read_failed'));
+            }
+
+            if ($chunk === '') {
+                if (feof($connection)) {
+                    throw new RuntimeException(__('olt.cli_read_eof'));
+                }
+
+                if (stream_get_meta_data($connection)['timed_out'] ?? false) {
+                    throw new RuntimeException(__('olt.cli_read_timeout'));
+                }
+
                 usleep(30_000);
 
                 continue;
@@ -347,11 +366,11 @@ class HiosoCliWriteService
             }
 
             if (preg_match($promptRegex, substr($buffer, -160))) {
-                break;
+                return $buffer;
             }
         }
 
-        return $buffer;
+        throw new RuntimeException(__('olt.cli_read_timeout'));
     }
 
     private function detectError(string $output): ?string

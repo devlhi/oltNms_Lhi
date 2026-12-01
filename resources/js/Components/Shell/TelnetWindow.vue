@@ -19,6 +19,8 @@ const termHost = ref(null);
 let term = null;
 let fit = null;
 let ws = null;
+let activeSessionId = 0;
+let tokenAbort = null;
 const encoder = new TextEncoder();
 
 const status = ref('idle'); // idle | connecting | connected | closed | error
@@ -118,85 +120,146 @@ function onResizeUp() {
 }
 
 // ---- terminal + websocket ----
-function setupTerm() {
-    if (term) return;
-    term = new Terminal({
+function isCurrent(sessionId) {
+    return sessionId === activeSessionId;
+}
+
+function setupTerm(sessionId) {
+    if (term || ! termHost.value) return;
+    const terminal = new Terminal({
         cursorBlink: true,
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
         fontSize: 13,
         scrollback: 5000,
         theme: { background: '#0b1220', foreground: '#e2e8f0', cursor: '#22d3ee' },
     });
+    term = terminal;
     fit = new FitAddon();
-    term.loadAddon(fit);
-    term.open(termHost.value);
+    terminal.loadAddon(fit);
+    terminal.open(termHost.value);
     fit.fit();
-    term.onData((d) => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
+    terminal.onData((d) => {
+        if (isCurrent(sessionId) && term === terminal && ws?.readyState === WebSocket.OPEN) {
+            // Keep xterm bytes intact (including CR); transport normalization is server-side.
             ws.send(encoder.encode(d));
         }
     });
 }
 
-async function start() {
+async function start(oltId, sessionId) {
+    const abort = new AbortController();
+    tokenAbort = abort;
     status.value = 'connecting';
     statusMessage.value = t('shell.telnet_requesting_token');
-    await nextTick();
-    setupTerm();
     try {
-        const { data } = await axios.post(route('smartolt.telnet.token', props.olt.id));
-        connect(data.ws_url);
-    } catch (e) {
+        await nextTick();
+        if (! isCurrent(sessionId)) return;
+        setupTerm(sessionId);
+        const { data } = await axios.post(route('smartolt.telnet.token', oltId), {}, { signal: abort.signal });
+        // Abort is best-effort: a response may already be queued when a target is closed/switched.
+        if (! isCurrent(sessionId)) return;
+        if (typeof data?.ws_url !== 'string' || ! data.ws_url) {
+            throw new Error('missing_ws_url');
+        }
+        connect(data.ws_url, sessionId);
+    } catch {
+        if (! isCurrent(sessionId)) return;
         status.value = 'error';
-        statusMessage.value = e?.response?.data?.message ?? t('shell.telnet_token_failed');
+        // Never render exceptions/axios config: even a server error may echo a ticket URL.
+        statusMessage.value = t('shell.telnet_token_failed');
         term?.writeln(`\x1b[31m${statusMessage.value}\x1b[0m`);
+    } finally {
+        if (tokenAbort === abort) tokenAbort = null;
     }
 }
 
-function connect(url) {
+function safeEndpoint(url) {
+    try {
+        const endpoint = new URL(url, window.location.href);
+        if (! ['ws:', 'wss:'].includes(endpoint.protocol)) return '[WebSocket]';
+        // Host/path only: do not expose userinfo, ticket query, other query params or fragment.
+        const path = endpoint.pathname === '/' ? '' : endpoint.pathname;
+        return `${endpoint.protocol}//${endpoint.host}${path}`;
+    } catch {
+        return '[WebSocket]';
+    }
+}
+
+function showConnectionError(endpoint) {
+    status.value = 'error';
+    statusMessage.value = t('shell.telnet_ws_error', { url: endpoint });
+    term?.writeln(`\r\n\x1b[31m${statusMessage.value}\x1b[0m`);
+}
+
+function connect(url, sessionId) {
+    if (! isCurrent(sessionId)) return;
+    const endpoint = safeEndpoint(url);
     statusMessage.value = 'Menyambung…';
-    ws = new WebSocket(url);
-    ws.binaryType = 'arraybuffer';
-    ws.onopen = () => {
+    let socket;
+    try {
+        socket = new WebSocket(url);
+    } catch {
+        showConnectionError(endpoint);
+        return;
+    }
+    ws = socket;
+    socket.binaryType = 'arraybuffer';
+    const isActiveSocket = () => isCurrent(sessionId) && ws === socket;
+    socket.onopen = () => {
+        if (! isActiveSocket()) return;
         status.value = 'connected';
         statusMessage.value = 'Tersambung';
-        nextTick(() => fit?.fit());
+        nextTick(() => {
+            if (isActiveSocket()) fit?.fit();
+        });
     };
-    ws.onmessage = (ev) => {
+    socket.onmessage = (ev) => {
+        if (! isActiveSocket()) return;
         const data = typeof ev.data === 'string' ? ev.data : new Uint8Array(ev.data);
         term?.write(data);
     };
-    ws.onclose = () => {
+    socket.onclose = () => {
+        if (! isActiveSocket()) return;
+        ws = null;
         if (status.value !== 'error') {
             status.value = 'closed';
             statusMessage.value = t('shell.telnet_closed');
         }
         term?.writeln('\r\n\x1b[33m[koneksi ditutup]\x1b[0m');
     };
-    ws.onerror = () => {
-        status.value = 'error';
-        // Tampilkan URL yang dicoba: penyebab tersering adalah URL WebSocket salah
-        // (port/skema) atau daemon telnet:proxy mati — tanpa URL sulit dibedakan.
-        statusMessage.value = t('shell.telnet_ws_error', { url });
-        term?.writeln(`\r\n\x1b[31m${statusMessage.value}\x1b[0m`);
+    socket.onerror = () => {
+        if (isActiveSocket()) showConnectionError(endpoint);
     };
 }
 
 function cleanup() {
-    try {
-        ws?.close();
-    } catch (e) { /* ignore */ }
+    // Invalidate first, before abort/close/dispose can synchronously schedule callbacks.
+    activeSessionId++;
+    tokenAbort?.abort();
+    tokenAbort = null;
+    const socket = ws;
     ws = null;
-    try {
-        term?.dispose();
-    } catch (e) { /* ignore */ }
+    if (socket) {
+        socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+        try {
+            socket.close();
+        } catch { /* ignore an already closed socket */ }
+    }
+    const terminal = term;
     term = null;
     fit = null;
+    try {
+        terminal?.dispose();
+    } catch { /* ignore an already disposed terminal */ }
     status.value = 'idle';
+    statusMessage.value = '';
 }
 
 function close() {
     cleanup();
+    window.removeEventListener('resize', onWindowResize);
+    onDragUp();
+    onResizeUp();
     emit('close');
 }
 
@@ -230,15 +293,16 @@ function onWindowResize() {
 watch(
     () => props.olt,
     (olt) => {
+        cleanup();
+        window.removeEventListener('resize', onWindowResize);
+        onDragUp();
+        onResizeUp();
         if (olt) {
             minimized.value = false;
             maximized.value = false;
             centerWindow();
             window.addEventListener('resize', onWindowResize);
-            start();
-        } else {
-            cleanup();
-            window.removeEventListener('resize', onWindowResize);
+            start(olt.id, activeSessionId);
         }
     },
     { immediate: true },

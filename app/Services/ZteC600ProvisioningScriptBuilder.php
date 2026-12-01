@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\AcsSetting;
 use App\Support\SmartOltSupport;
 use RuntimeException;
 
@@ -78,6 +79,9 @@ class ZteC600ProvisioningScriptBuilder
         $acsUrl = self::cli((string) $data['acs_url']);
         $acsUser = self::cli((string) $data['acs_username']);
         $acsPass = self::cli((string) $data['acs_password']);
+        if ($acsPass === AcsSetting::PASSWORD_REUSE) {
+            throw new RuntimeException('ACS password sentinel cannot be emitted in a CLI script.');
+        }
 
         $description = $this->description($data);
 

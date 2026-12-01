@@ -6,6 +6,7 @@ use App\Models\SnmpOlt;
 use App\Models\TelegramSetting;
 use App\Models\User;
 use App\Services\CData\CDataOltScanner;
+use App\Services\Dashboard\DashboardStatsService;
 use App\Services\ZteRemoteOnuService;
 use App\Services\ZteUncfgOnuService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -130,6 +131,38 @@ class TelegramWebhookTest extends TestCase
             && $request['chat_id'] === '999'
             && str_contains($request['text'], 'Akses ditolak')
             && ! str_contains($request['text'], 'OLT-RAHASIA'));
+    }
+
+    public function test_start_and_menu_require_authorization_before_reading_statistics(): void
+    {
+        Http::fake(['api.telegram.org/*' => Http::response(['ok' => true], 200)]);
+        $this->configureBot(['chat_id' => '111']);
+        $this->seedOltWithOnus();
+        $this->mock(DashboardStatsService::class)->shouldNotReceive('statCards');
+
+        foreach (['/start', '/menu', '/start@MyBot', '/menu@MyBot'] as $command) {
+            $this->postWebhook($this->update('999', $command))->assertOk();
+        }
+
+        Http::assertSentCount(4);
+        Http::assertNotSent(fn ($request) => ! str_contains($request['text'] ?? '', 'Akses ditolak')
+            || str_contains($request['text'] ?? '', 'KusumaVision NMS')
+            || str_contains($request['text'] ?? '', 'ONU:')
+            || isset($request['reply_markup']['inline_keyboard']));
+    }
+
+    public function test_start_opens_the_menu_for_an_authorized_chat(): void
+    {
+        Http::fake(['api.telegram.org/*' => Http::response(['ok' => true], 200)]);
+        $this->configureBot(['chat_id' => '111']);
+        $this->seedOltWithOnus();
+
+        $this->postWebhook($this->update('111', '/start'))->assertOk();
+
+        Http::assertSent(fn ($request) => str_contains($request->url(), 'sendMessage')
+            && str_contains($request['text'], 'KusumaVision NMS')
+            && str_contains($request['text'], 'ONU:')
+            && isset($request['reply_markup']['inline_keyboard']));
     }
 
     public function test_id_and_ping_work_for_unregistered_chat(): void
